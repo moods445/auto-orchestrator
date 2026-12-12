@@ -8,17 +8,29 @@ const HOT_ZONE_RULE =
 
 export function createOrchestrator(ctx, opts) {
   let rootSessionID;
+  let rootBaseTitle = "";
   const rootDir = ctx.location.directory;
   const projectID = ctx.location.project?.id;
   const timeout = opts.sessionTimeoutMs ?? 15 * 60 * 1000;
   L.setDebug(opts.debug === true);
+
+  // Keep the user's original session title and mirror auto status as a suffix:
+  // "<original> · auto ⏳ <progress>" / "<original> · auto ✅ n/m".
+  // A previous run's auto title is dropped so reruns don't stack suffixes.
+  function titleWith(status, detail) {
+    const base = rootBaseTitle && !rootBaseTitle.startsWith("auto ") && !rootBaseTitle.startsWith("auto ⏳") && !rootBaseTitle.startsWith("auto ✅") && !rootBaseTitle.startsWith("auto ❌")
+      ? rootBaseTitle
+      : "";
+    const suffix = detail ? `auto ${status} ${detail}` : `auto ${status}`;
+    return (base ? `${base} · ${suffix}` : suffix).slice(0, 100);
+  }
 
   const report = async (text) => {
     if (!rootSessionID) return;
     // Title is the only surface visible in the TUI without waking an agent
     // turn, so mirror the latest progress there as well as in the inbox.
     const oneLine = String(text).split("\n")[0].replace(/\s+/g, " ").trim().slice(0, 48);
-    await ctx.session.update({ sessionID: rootSessionID, title: `auto ⏳ ${oneLine}` }).catch(() => {});
+    await ctx.session.update({ sessionID: rootSessionID, title: titleWith("⏳", oneLine) }).catch(() => {});
     try {
       // Never wake the user's session: a resuming synthetic message would start
       // a real agent turn that duplicates (and can mutate) the orchestrated work.
@@ -357,7 +369,7 @@ export function createOrchestrator(ctx, opts) {
   // has no form API in this runtime). Throws with guidance on no/timeout.
   async function askEmptyCommit() {
     const waitMs = opts.askTimeoutMs ?? 5 * 60 * 1000;
-    await ctx.session.update({ sessionID: rootSessionID, title: "auto ⏳ 等待确认是否创建空 commit" }).catch(() => {});
+    await ctx.session.update({ sessionID: rootSessionID, title: titleWith("⏳", "等待确认是否创建空 commit") }).catch(() => {});
     await report("等待用户确认是否创建空 commit");
     const asker = await spawn("planner", opts.models?.planner, "ask:empty-commit", rootDir);
     let text = "";
@@ -392,8 +404,13 @@ export function createOrchestrator(ctx, opts) {
     );
   }
 
-  return async function run(sessionID, taskText) {
+  async function run(sessionID, taskText) {
     rootSessionID = sessionID;
+    rootBaseTitle = "";
+    try {
+      const info = L.unwrap(await ctx.session.get({ sessionID }));
+      if (typeof info?.title === "string") rootBaseTitle = info.title;
+    } catch {}
     const id = L.taskID(taskText);
     await report(`开始任务 ${id}`);
 
@@ -471,8 +488,16 @@ export function createOrchestrator(ctx, opts) {
     // progress onto the title as `auto ⏳ ...`.
     const mark = failed() || ctxState.abort.reason ? "❌" : "✅";
     await ctx.session
-      .update({ sessionID, title: `auto ${mark} ${done()}/${plan.units.length}` })
+      .update({ sessionID, title: titleWith(mark, `${done()}/${plan.units.length}`) })
       .catch(() => {});
     return lines.join("\n");
+  }
+
+  // Early failures never reach run()'s final title; let the command callback
+  // mark the preserved-title form instead of a bare "auto ❌".
+  run.setFailureTitle = async (sessionID) => {
+    await ctx.session.update({ sessionID, title: titleWith("❌", "") }).catch(() => {});
   };
+
+  return run;
 }

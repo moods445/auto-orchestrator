@@ -55,7 +55,11 @@ export default Plugin.define({
             // title update at the end of run(), and the queued synthetic below
             // is invisible until the next user turn. Mirror the failure on the
             // session title so it is visible immediately, without waking an agent.
-            await ctx.session.update({ sessionID, title: "auto ❌" }).catch(() => {});
+            if (typeof orchestrate.setFailureTitle === "function") {
+              await orchestrate.setFailureTitle(sessionID).catch(() => {});
+            } else {
+              await ctx.session.update({ sessionID, title: "auto ❌" }).catch(() => {});
+            }
             await ctx.session.synthetic({
               sessionID,
               text: `[auto] 失败：${e?.message || String(e)}`,

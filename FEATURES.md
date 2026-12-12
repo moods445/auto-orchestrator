@@ -326,7 +326,7 @@ ctx.session.synthetic({ sessionID, text: "[auto] ...", resume: false })
 可见性：
 
 - 详细进度与最终报告保存在会话收件箱，用户下一次与该会话交互时按序出现；
-- 每次进度汇报都会同步刷新会话标题为 `auto ⏳ <最新进度>`（TUI 标题栏/会话列表实时可见），结束时改为 `auto ✅ n/m` / `auto ❌ n/m`；
+- 每次进度汇报都会同步刷新会话标题为 `<原标题> · auto ⏳ <最新进度>`（保留用户原会话名，TUI 标题栏/会话列表实时可见），结束时改为 `<原标题> · auto ✅ n/m` / `<原标题> · auto ❌ n/m`；重复运行不叠加后缀；
 - 调试时可用 `GET /api/session/{sessionID}/inbox` 查看队列。
 
 ## 10. 失败与边界处理
