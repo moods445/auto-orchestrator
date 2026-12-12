@@ -103,6 +103,27 @@ export function validatePlan(plan) {
       if (d === u.id) throw new Error(`unit ${u.id} depends on itself`);
     }
   }
+  // Public API entries are the cross-unit contract. Accept both
+  // "name(args) -> ret" strings and { name, signature, note } objects.
+  for (const u of plan.units) {
+    const raw = Array.isArray(u.api) ? u.api : [];
+    u.api = raw
+      .map((entry) => {
+        if (typeof entry === "string") {
+          const s = entry.trim();
+          return s ? { name: s, signature: "", note: "" } : null;
+        }
+        if (!entry || typeof entry !== "object") return null;
+        const name = typeof entry.name === "string" ? entry.name.trim() : "";
+        if (!name) return null;
+        return {
+          name,
+          signature: typeof entry.signature === "string" ? entry.signature.trim() : "",
+          note: typeof entry.note === "string" ? entry.note.trim() : "",
+        };
+      })
+      .filter(Boolean);
+  }
   // cycle check
   const state = new Map();
   const visit = (id) => {

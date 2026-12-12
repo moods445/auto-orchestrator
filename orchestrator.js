@@ -202,18 +202,20 @@ export function createOrchestrator(ctx, opts) {
       `你只能写入 \`.agents/.plans/\` 下的计划文件，不得创建或修改任何其他文件。`,
       "",
       "硬约束：",
-      "- 只描述要达成什么、范围、依赖、怎么算完成；禁止贴代码、函数签名、行号、具体改法、grep 命令。",
+      "- 只描述要达成什么、范围、依赖、怎么算完成；禁止贴函数体/实现代码、行号、具体改法、grep 命令。",
+      "- 跨单元公开接口必须定死：在 `api` 字段列出精确的标识符与签名（只给接口，不给实现）。桩单元必须列全；impl 单元必须列出它实现/保持/新增的公开接口（通常从桩单元拷贝名称与签名）。私有辅助函数不列，由执行单元自行决定。",
+      "- `api` 每项写成 {\"name\":\"add\",\"signature\":\"add(a, b) -> int\",\"note\":\"可选说明\"}；签名可省略，但 name 必须有。后续单元只能实现/沿用这些名称，不得改名或加别名。",
       "- 拆成最小可执行单元：每项含 ID/目标/改动范围/验收标准(行为结果)/依赖。",
       "- `deps` 只能填单元 ID 本身（如 `\"U1\"`），不要带冒号或说明文字；依赖原因写到 `contract` 字段。",
       "- 最大化并行；只有真实产物依赖或同文件冲突才声明依赖；依赖必须拓扑排序。",
-      "- 优先「先立桩、后实现」：共享 import/注册/清单等热区由桩单元预先写好；空函数占位即可，不要求正式接口。",
-      "- 桩单元必须是**空骨架**（所有任务一律按编程类任务处理）：按目标语言写空函数/空类/空模块（如 `pass`、`return None`、`{}` 等惯用占位），配套配置文件只写键与空值结构；不得包含业务逻辑、不得返回/产生最终业务结果。桩的验收标准必须包含一条负向标准，如「调用返回 None/空值，未实现最终行为」——只写结构性标准（存在/可导入/可调用）是不合格的。",
-      "- 桩单元要写明契约（名称/职责/数据形状），后续实现单元依赖桩单元但彼此可并行。",
+      "- 优先「先立桩、后实现」：共享 import/注册/清单等热区由桩单元预先写好；桩只写规格 `api` 里的空函数，不要求正式实现。",
+      "- 桩单元必须是**空骨架**（所有任务一律按编程类任务处理）：按目标语言写空函数/空类/空模块（如 `pass`、`return None`、`{}` 等惯用占位），配套配置文件只写键与空值结构；不得包含业务逻辑、不得返回/产生最终业务结果、不得新增 `api` 之外的公开入口或别名。桩的验收标准必须包含一条负向标准，如「调用返回 None/空值，未实现最终行为」——只写结构性标准（存在/可导入/可调用）是不合格的。",
+      "- 桩单元要写明契约（以 `api` 为准确清单，职责与数据形状写在 `contract`），后续实现单元依赖桩单元但彼此可并行。",
       "",
       "必须只写入以下文件（绝对路径）：",
       `- \`${dir}/${id}.md\`：索引（任务目标、单元清单、拓扑顺序、非目标）。`,
-      `- \`${dir}/${id}.json\`：机器可读计划，格式为 {"taskID":"${id}","goal":"...","units":[{"id":"U1","type":"stub|impl","goal":"...","files":["..."],"acceptance":["..."],"deps":[],"contract":"..."}]}。`,
-      `- \`${dir}/${id}-<单元ID>.md\`：每个单元一个独立规格文件（例如 \`${id}-U1.md\`），内容含该单元的目标、改动范围、契约、验收标准、依赖。units 里每个单元都必须有对应的文件。`,
+      `- \`${dir}/${id}.json\`：机器可读计划，格式为 {"taskID":"${id}","goal":"...","units":[{"id":"U1","type":"stub|impl","goal":"...","files":["..."],"acceptance":["..."],"deps":[],"api":[{"name":"add","signature":"add(a, b) -> int","note":""}],"contract":"..."}]}。`,
+      `- \`${dir}/${id}-<单元ID>.md\`：每个单元一个独立规格文件（例如 \`${id}-U1.md\`），内容含该单元的目标、改动范围、契约（公开接口以 api 为准，逐项列出名称与签名）、验收标准、依赖。units 里每个单元都必须有对应的文件。`,
       `- \`${dir}/.gitignore\`：注释说明目录用途，随后两行 \`*\` 和 \`!.gitignore\`。`,
       "",
       "不要创建任何实现文件（.py/.js 等），不要修改仓库里任何已存在的文件。",
@@ -225,6 +227,9 @@ export function createOrchestrator(ctx, opts) {
 
   async function executorPrompt(unit, taskText, planPath, attempt, gaps) {
     const isStub = String(unit.type || "").toLowerCase() === "stub";
+    const apiText = (unit.api || [])
+      .map((a) => `- ${a.signature ? `${a.name}：${a.signature}` : a.name}${a.note ? `（${a.note}）` : ""}`)
+      .join("\n");
     return [
       "你是执行子 agent，只完成分配给你的一个最小可执行单元。",
       `任务ID：${unit._taskID}；单元：${unit.id}（${unit.type || "impl"}）。`,
@@ -233,9 +238,10 @@ export function createOrchestrator(ctx, opts) {
       `依赖单元：${(unit.deps || []).join(", ") || "无"}`,
       "",
       HOT_ZONE_RULE,
+      apiText ? `【公开接口契约】本单元的公开入口以以下清单为准，名称与签名不得改动；不得缺少清单内入口，禁止新增别名或未列出的公开 API：\n${apiText}` : "",
       isStub
-        ? "【桩单元硬约束】本单元只创建空骨架：按目标语言写空函数/空类/空模块（`pass`、`return None`、`{}` 等惯用占位），配套配置文件只写键与空值。禁止实现任何业务逻辑，禁止返回最终业务结果，后续 impl 单元会补全。越界实现会被 verifier 判 IMPL_GAP 打回。"
-        : "",
+        ? "【桩单元硬约束】本单元只创建空骨架：按目标语言写空函数/空类/空模块（`pass`、`return None`、`{}` 等惯用占位），配套配置文件只写键与空值。只实现上面列出的公开入口，禁止新增别名/兼容入口/未列出的公开 API。禁止实现任何业务逻辑，禁止返回最终业务结果，后续 impl 单元会补全。越界实现会被 verifier 判 IMPL_GAP 打回。"
+        : "只实现规格描述的行为；已存在的公开接口不得改名或加别名，新增公开接口必须已在规格 api 中列出。",
       "只读取自己的单元文件，不要读其他单元文件。完成后运行相关自测。",
       "如果工具失败或无法完成，如实说明，不要假装完成。最终是否完成由独立 verifier 判定。",
       attempt > 1 ? `\n这是第 ${attempt} 轮。verifier 指出的缺口：\n${gaps || ""}` : "",
@@ -244,15 +250,19 @@ export function createOrchestrator(ctx, opts) {
 
   async function verifierPrompt(unit, executorSummary, attempt) {
     const isStub = String(unit.type || "").toLowerCase() === "stub";
+    const apiText = (unit.api || [])
+      .map((a) => `- ${a.signature ? `${a.name}：${a.signature}` : a.name}${a.note ? `（${a.note}）` : ""}`)
+      .join("\n");
     return [
       "你是独立验收 agent，只核对一个最小可执行单元是否真的完成。",
       `单元规格文件：${unit._file}`,
       `执行方自述：\n${executorSummary || "(empty)"}`,
       "",
+      apiText ? `【公开接口契约】只允许以下公开入口，名称与签名必须一致：\n${apiText}` : "",
       "独立读取实际代码、git diff 和测试证据，逐条核对验收标准；同时检查是否改动了单元范围外的文件或共享热区。",
       isStub
-        ? "【桩单元负向核查】桩只能是空骨架（空函数/空类/空模块、空配置值）。若已包含业务逻辑或已返回最终业务结果，即使结果正确也必须判 VERDICT: INCOMPLETE + GAP_TYPE: IMPL_GAP，缺口写明越界位置。"
-        : "",
+        ? "【桩单元负向核查】桩只能是空骨架（空函数/空类/空模块、空配置值）。若已包含业务逻辑或已返回最终业务结果，即使结果正确也必须判 VERDICT: INCOMPLETE + GAP_TYPE: IMPL_GAP，缺口写明越界位置。公开 API 面必须与规格 api 完全一致：多一个别名/兼容入口、少一个列出的入口、或改动名称/签名，都判 IMPL_GAP。"
+        : "若缺少规格 api 列出的入口、改动已定公开接口、增加别名，或新增了未列出的公开入口，判 IMPL_GAP。",
       "不要修改任何文件，不要采信执行方自述。",
       attempt > 1 ? `这是第 ${attempt} 轮复核。` : "",
       "最终回复必须严格包含：",
@@ -292,6 +302,13 @@ export function createOrchestrator(ctx, opts) {
       if (!ok) missing.push(u.id);
     }
     return missing;
+  }
+
+  // Stub units define the cross-unit interface, so they must pin public names.
+  function unitsMissingApi(plan) {
+    return plan.units
+      .filter((u) => String(u.type || "").toLowerCase() === "stub" && (!Array.isArray(u.api) || u.api.length === 0))
+      .map((u) => u.id);
   }
 
   async function runUnit(unit, ctxState) {
@@ -335,7 +352,7 @@ export function createOrchestrator(ctx, opts) {
     st.branch = `auto/${ctxState.taskID}/${unit.id}`;
     await dlog(ctxState.dbg, "unit.start", {
       unit: unit.id, type: unit.type || "impl", worktree: wt.directory,
-      files: declaredFiles(unit, wt.directory), deps: unit.deps || [],
+      files: declaredFiles(unit, wt.directory), deps: unit.deps || [], api: unit.api || [],
     });
     await report(`${unit.id} 开始执行（worktree: ${wt.directory}）`);
 
@@ -613,7 +630,7 @@ export function createOrchestrator(ctx, opts) {
     await dlog(dbg, "plan.committed", { commit: await L.gitHead(rootDir).catch(() => "") });
 
     let plan = await readPlan(id);
-    await dlog(dbg, "plan.done", { units: plan.units.map((u) => ({ id: u.id, type: u.type || "impl", files: u.files || [], deps: u.deps || [] })) });
+    await dlog(dbg, "plan.done", { units: plan.units.map((u) => ({ id: u.id, type: u.type || "impl", files: u.files || [], deps: u.deps || [], api: u.api || [] })) });
     let missing = await missingUnitFiles(plan);
     if (missing.length) {
       await askPlanner([
@@ -625,6 +642,19 @@ export function createOrchestrator(ctx, opts) {
       missing = await missingUnitFiles(plan);
       if (missing.length) {
         throw new Error(`计划缺少单元规格文件：${missing.join(", ")}\n预期路径：${planDir}/${id}-<单元ID>.md`);
+      }
+    }
+    let missingApi = unitsMissingApi(plan);
+    if (missingApi.length) {
+      await askPlanner([
+        `以下桩单元没有在 plan.json 的 api 字段给出公开接口清单：${missingApi.join(", ")}。`,
+        `请只为这些单元补充精确的公开标识符与签名（name/signature/note），并同步到对应单元规格文件；不要写函数体，不要改动其他内容。`,
+        `任务ID：${id}。`,
+      ].join("\n"));
+      plan = await readPlan(id);
+      missingApi = unitsMissingApi(plan);
+      if (missingApi.length) {
+        throw new Error(`桩单元缺少 api 公开接口清单：${missingApi.join(", ")}`);
       }
     }
     const st = new Map();
