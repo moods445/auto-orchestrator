@@ -169,6 +169,7 @@ export function createOrchestrator(ctx, opts) {
       "- `deps` 只能填单元 ID 本身（如 `\"U1\"`），不要带冒号或说明文字；依赖原因写到 `contract` 字段。",
       "- 最大化并行；只有真实产物依赖或同文件冲突才声明依赖；依赖必须拓扑排序。",
       "- 优先「先立桩、后实现」：共享 import/注册/清单等热区由桩单元预先写好；空函数占位即可，不要求正式接口。",
+      "- 桩单元必须是**空骨架**：函数体只写 `pass`（调用返回 `None`），文件/结构写空占位；不得包含任何业务逻辑、不得返回最终业务结果。桩的验收标准必须包含一条负向标准，如「调用返回 None，未实现最终行为」——只写结构性标准（可导入/可调用）是不合格的。",
       "- 桩单元要写明契约（名称/职责/数据形状），后续实现单元依赖桩单元但彼此可并行。",
       "",
       "必须只写入以下文件（绝对路径）：",
@@ -185,6 +186,7 @@ export function createOrchestrator(ctx, opts) {
   }
 
   async function executorPrompt(unit, taskText, planPath, attempt, gaps) {
+    const isStub = String(unit.type || "").toLowerCase() === "stub";
     return [
       "你是执行子 agent，只完成分配给你的一个最小可执行单元。",
       `任务ID：${unit._taskID}；单元：${unit.id}（${unit.type || "impl"}）。`,
@@ -193,6 +195,9 @@ export function createOrchestrator(ctx, opts) {
       `依赖单元：${(unit.deps || []).join(", ") || "无"}`,
       "",
       HOT_ZONE_RULE,
+      isStub
+        ? "【桩单元硬约束】本单元只创建空骨架：函数体只能写 `pass`（或 `return None`），类/模块只写空结构。禁止实现任何业务逻辑，禁止返回最终业务结果——哪怕你已知最终返回值也不得现在实现，后续 impl 单元会补全。越界实现会被 verifier 判 IMPL_GAP 打回。"
+        : "",
       "只读取自己的单元文件，不要读其他单元文件。完成后运行相关自测。",
       "如果工具失败或无法完成，如实说明，不要假装完成。最终是否完成由独立 verifier 判定。",
       attempt > 1 ? `\n这是第 ${attempt} 轮。verifier 指出的缺口：\n${gaps || ""}` : "",
@@ -200,12 +205,16 @@ export function createOrchestrator(ctx, opts) {
   }
 
   async function verifierPrompt(unit, executorSummary, attempt) {
+    const isStub = String(unit.type || "").toLowerCase() === "stub";
     return [
       "你是独立验收 agent，只核对一个最小可执行单元是否真的完成。",
       `单元规格文件：${unit._file}`,
       `执行方自述：\n${executorSummary || "(empty)"}`,
       "",
       "独立读取实际代码、git diff 和测试证据，逐条核对验收标准；同时检查是否改动了单元范围外的文件或共享热区。",
+      isStub
+        ? "【桩单元负向核查】桩只能是空骨架（`pass`/`return None`/空结构）。若函数体已包含业务逻辑或已返回最终业务结果，即使结果正确也必须判 VERDICT: INCOMPLETE + GAP_TYPE: IMPL_GAP，缺口写明越界实现的位置。"
+        : "",
       "不要修改任何文件，不要采信执行方自述。",
       attempt > 1 ? `这是第 ${attempt} 轮复核。` : "",
       "最终回复必须严格包含：",
