@@ -15,6 +15,10 @@ export function createOrchestrator(ctx, opts) {
 
   const report = async (text) => {
     if (!rootSessionID) return;
+    // Title is the only surface visible in the TUI without waking an agent
+    // turn, so mirror the latest progress there as well as in the inbox.
+    const oneLine = String(text).split("\n")[0].replace(/\s+/g, " ").trim().slice(0, 48);
+    await ctx.session.update({ sessionID: rootSessionID, title: `auto ⏳ ${oneLine}` }).catch(() => {});
     try {
       // Never wake the user's session: a resuming synthetic message would start
       // a real agent turn that duplicates (and can mutate) the orchestrated work.
@@ -103,6 +107,7 @@ export function createOrchestrator(ctx, opts) {
       "硬约束：",
       "- 只描述要达成什么、范围、依赖、怎么算完成；禁止贴代码、函数签名、行号、具体改法、grep 命令。",
       "- 拆成最小可执行单元：每项含 ID/目标/改动范围/验收标准(行为结果)/依赖。",
+      "- `deps` 只能填单元 ID 本身（如 `\"U1\"`），不要带冒号或说明文字；依赖原因写到 `contract` 字段。",
       "- 最大化并行；只有真实产物依赖或同文件冲突才声明依赖；依赖必须拓扑排序。",
       "- 优先「先立桩、后实现」：共享 import/注册/清单等热区由桩单元预先写好；空函数占位即可，不要求正式接口。",
       "- 桩单元要写明契约（名称/职责/数据形状），后续实现单元依赖桩单元但彼此可并行。",
@@ -458,16 +463,16 @@ export function createOrchestrator(ctx, opts) {
     }
 
     const lines = [...st.entries()].map(([uid, s]) => `${uid}: ${s.status}${s.error ? ` (${s.error})` : ""}`);
-    // Session title is the only surface that is visible without waking an agent
-    // turn, so mirror the final result there too.
-    const mark = failed() || ctxState.abort.reason ? "❌" : "✅";
-    await ctx.session
-      .update({ sessionID, title: `auto ${mark} ${done()}/${plan.units.length}` })
-      .catch(() => {});
     if (!failed() && !ctxState.abort.reason) {
       await removeWorktree(plannerWt).catch(() => {});
     }
     await report(`任务 ${id} 结束\n${lines.join("\n")}`);
+    // Final title must be written after the last report(), which mirrors
+    // progress onto the title as `auto ⏳ ...`.
+    const mark = failed() || ctxState.abort.reason ? "❌" : "✅";
+    await ctx.session
+      .update({ sessionID, title: `auto ${mark} ${done()}/${plan.units.length}` })
+      .catch(() => {});
     return lines.join("\n");
   };
 }

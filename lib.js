@@ -77,6 +77,18 @@ export function validatePlan(plan) {
     if (ids.has(u.id)) throw new Error(`duplicate unit id: ${u.id}`);
     ids.add(u.id);
   }
+  // Normalize deps to bare unit IDs: planners sometimes write
+  // "U1：需要已冻结的姓氏池落点" instead of "U1".
+  for (const u of plan.units) {
+    const raw = Array.isArray(u.deps) ? u.deps : [];
+    const norm = raw.map((d) => {
+      const s = String(d).trim();
+      const m = s.match(/^([A-Za-z][A-Za-z0-9_-]*)/);
+      const tok = m ? m[1] : s;
+      return ids.has(tok) ? tok : s;
+    });
+    u.deps = norm.filter((v, i) => norm.indexOf(v) === i);
+  }
   for (const u of plan.units) {
     for (const d of u.deps || []) {
       if (!ids.has(d)) throw new Error(`unit ${u.id} depends on unknown unit ${d}`);
