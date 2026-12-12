@@ -9,8 +9,8 @@ OpenCode V2 插件：把「规划 → 并行执行 → 独立验收 → 合并�
 在**任意 git 仓库**的 OpenCode 会话里：
 
 ```text
-/auto <任务描述>        # 跑完整流水线
-/auto-debug [on|off]   # 开关调试模式，无参数则切换；对后续 /auto 生效
+/auto <任务描述>        # 正常模式：跑完整流水线
+/auto-debug <任务描述>  # 调试模式：同 /auto，额外记录流程事件、行级溯源与子代理越界核查
 ```
 
 要求：
@@ -51,12 +51,11 @@ OpenCode V2 插件：把「规划 → 并行执行 → 独立验收 → 合并�
 | `sessionTimeoutMs` | `900000` | 子会话单轮超时 |
 | `askTimeoutMs` | `300000` | 等待用户确认创建空 commit 的上限 |
 | `integrationCommand` | `""` | 每单元合并后执行的集成检查命令；失败则该单元判失败并保留 worktree |
-| `debug` | `false` | 调试模式：结构化事件流（`.agents/.plans/<taskID>.debug.jsonl`）+ 子代理越界核查与行级溯源，详见 FEATURES §11 |
 | `models.planner` / `.executor` / `.verifier` | 未设置 | `provider/model`；可写在 `opencode.json` 或本地 `models.local.json`（已 gitignore） |
 | `requireGit` / `merge` / `onConflict` | `true` / `squash` / `stop` | `requireGit` 控制非仓库时自动 init 还是报错；其余为保留字段 |
 
 ## 行为说明
 
 - 进度/结果用 `resume: false` 的 synthetic 消息写入会话收件箱，**不会唤醒用户会话**（唤醒会触发一轮真实 agent 工作，重复甚至改动文件）。这些消息在用户下一次交互时按序显示；会话标题提供即时的最终状态。
-- 调试：会话内 `/auto-debug [on|off]` 运行时开关，或配置 `options.debug: true`；开启后写结构化事件流并做子代理越界核查，详见 FEATURES §11。仅需文本日志时设置 `OPENCODE_AUTO_DEBUG=1`，写入 `/tmp/auto-orch.log`。
+- 调试：用 `/auto-debug <任务描述>` 以调试模式跑同一条流水线，记录结构化事件流并做子代理越界核查，详见 FEATURES §11。仅需文本日志时设置 `OPENCODE_AUTO_DEBUG=1`，写入 `/tmp/auto-orch.log`。
 - 计划文件不会自动删除；确认无用后可手动删除 `.agents/.plans/`。

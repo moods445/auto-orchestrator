@@ -26,7 +26,6 @@ const DEFAULTS = {
   sessionTimeoutMs: 15 * 60 * 1000,
   askTimeoutMs: 5 * 60 * 1000,
   integrationCommand: "",
-  debug: false,
   models: {},
 };
 
@@ -39,17 +38,21 @@ export default Plugin.define({
     const orchestrate = createOrchestrator(ctx, opts);
 
     ctx.command.transform((editor) => {
-      editor.add({
-        name: "auto",
-        description: "自动流水线：规划 → 按依赖并行执行 → 独立验收 → 合并（git worktree 隔离）",
+      // /auto runs in normal mode; /auto-debug runs the same pipeline with the
+      // debug flow log + subagent boundary checks. Mode is fixed per invocation.
+      const makeCommand = (name, description, debug) => ({
+        name,
+        description,
         execute: async ({ sessionID, prompt }) => {
           const text = typeof prompt?.text === "string" ? prompt.text.trim() : "";
           if (!text) {
-            await ctx.session.synthetic({ sessionID, text: "[auto] 用法：/auto <任务描述>", resume: false }).catch(() => {});
+            await ctx.session
+              .synthetic({ sessionID, text: `[${name}] 用法：/${name} <任务描述>`, resume: false })
+              .catch(() => {});
             return;
           }
           try {
-            await orchestrate(sessionID, text);
+            await orchestrate(sessionID, text, { debug });
           } catch (e) {
             // Early failures (not a git repo, dirty tree, ...) never reach the
             // title update at the end of run(), and the queued synthetic below
@@ -62,42 +65,15 @@ export default Plugin.define({
             }
             await ctx.session.synthetic({
               sessionID,
-              text: `[auto] 失败：${e?.message || String(e)}`,
+              text: `[${name}] 失败：${e?.message || String(e)}`,
               resume: false,
             }).catch(() => {});
           }
         },
       });
 
-      editor.add({
-        name: "auto-debug",
-        description: "开关 /auto 调试模式：/auto-debug [on|off]，无参数切换",
-        execute: async ({ sessionID, prompt }) => {
-          const arg = (typeof prompt?.text === "string" ? prompt.text.trim().toLowerCase() : "").split(/\s+/)[0] || "";
-          let enabled;
-          if (arg === "on" || arg === "true" || arg === "1") enabled = true;
-          else if (arg === "off" || arg === "false" || arg === "0") enabled = false;
-          else enabled = !opts.debug;
-          if (typeof orchestrate.setDebugMode === "function") {
-            await orchestrate.setDebugMode(enabled).catch(() => {});
-          } else {
-            opts.debug = enabled;
-          }
-          const state = enabled ? "on" : "off";
-          try {
-            const got = await ctx.session.get({ sessionID }).catch(() => null);
-            const info = got && typeof got === "object" && "data" in got ? got.data : got;
-            let t = typeof info?.title === "string" ? info.title.trim() : "";
-            t = t.replace(/ · debug:(on|off)$/, "");
-            const base = t && !t.startsWith("auto ") && !t.startsWith("auto ⏳") && !t.startsWith("auto ✅") && !t.startsWith("auto ❌") ? t : "";
-            const title = base ? `${base} · debug:${state}` : `debug:${state}`;
-            await ctx.session.update({ sessionID, title: title.slice(0, 100) }).catch(() => {});
-          } catch {}
-          await ctx.session
-            .synthetic({ sessionID, text: `[auto] debug 已${enabled ? "开启" : "关闭"}（对后续 /auto 生效）`, resume: false })
-            .catch(() => {});
-        },
-      });
+      editor.add(makeCommand("auto", "自动流水线：规划 → 按依赖并行执行 → 独立验收 → 合并（git worktree 隔离）", false));
+      editor.add(makeCommand("auto-debug", "调试模式自动流水线：同 /auto，并记录流程事件、行级溯源与子代理越界核查", true));
     });
   },
 });

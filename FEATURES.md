@@ -90,13 +90,14 @@ auto-orchestrator/
 
 ```text
 /auto 创建 calc.py，包含 add(a,b) 和 mul(a,b) 两个独立函数
+/auto-debug 创建 calc.py，包含 add(a,b) 和 mul(a,b) 两个独立函数
 ```
 
+- `/auto` 为正常模式；`/auto-debug` 为调试模式：跑同一条流水线，额外记录流程事件、行级溯源，并核查子代理越界。两者都没有模式参数。
 - 任务描述会被转成任务 ID：`auto-YYYYMMDD-HHMMSS-<slug>`。
 - 命令回调在服务端执行，不产生主会话的 agent 轮次。
 - 空参数只会在收件箱写一条用法提示。
 - 同一会话不要并发执行多个 `/auto`（收尾会改会话标题）；不同会话可并行，任务 ID 不同、worktree 不冲突。
-- 同一插件还注册了 `/auto-debug [on|off]`：运行时开关调试模式（无参数切换），作用于当前 location 的编排器实例，对后续 `/auto` 生效；反馈写在会话标题后缀 `· debug:on/off` 与收件箱中。
 
 ## 5. 端到端流程
 
@@ -283,7 +284,6 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 | `sessionTimeoutMs` | number | `900000` | 单次 `ask` 的等待上限（含规划） |
 | `askTimeoutMs` | number | `300000` | 等待用户确认创建空 commit 的上限 |
 | `integrationCommand` | string | `""` | 每单元合并后执行的检查命令；失败回滚该单元 |
-| `debug` | boolean | `false` | 调试模式（也可运行时用 `/auto-debug` 开关）；含结构化事件流与越界核查，见 §11 |
 | `models.planner` | string | 未设置 | `provider/model`；未设置时用 agent/父会话模型 |
 | `models.executor` | string | 未设置 | 同上 |
 | `models.verifier` | string | 未设置 | 同上 |
@@ -293,7 +293,7 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 - 仓库不内置任何模型 ID。模型属于本地配置：可写在 `opencode.json` 的 `options.models`，或插件目录的 `models.local.json`（已 gitignore）。
 - 优先级：`options.models` > `models.local.json` > 子会话继承。`models` 采用浅合并，只覆盖传入的键。
 - `merge` / `onConflict` 是保留字段，当前行为固定；为兼容旧配置而保留。
-- 调试也可通过服务进程环境变量 `OPENCODE_AUTO_DEBUG=1` 打开。
+- 文本日志（`OPENCODE_AUTO_DEBUG=1` 时写入 `/tmp/auto-orch.log`）对所有运行生效；结构化调试事件只由 `/auto-debug` 产生。
 
 ## 8. 会话与模型
 
@@ -347,11 +347,11 @@ ctx.session.synthetic({ sessionID, text: "[auto] ...", resume: false })
 | 合并前主仓库变脏 | 停止并保留 worktree（防误合并） |
 | 集成检查失败 | 回滚该单元合并、保留 worktree、其他单元继续 |
 | 单元 diff 为空 | 视为已完成（no-op 合并） |
-| 命令回调抛错 | 收件箱写入 `[auto] 失败：...` |
+| 命令回调抛错 | 收件箱写入 `[auto] 失败：...` 或 `[auto-debug] 失败：...` |
 
 ## 11. 调试（debug 模式）
 
-开启：`options.debug = true`、会话内 `/auto-debug [on|off]`、或服务进程 `OPENCODE_AUTO_DEBUG=1`（只开文本日志）。命令开关只影响当前 location 的编排器实例与后续运行（运行中开启也会补建当次日志路径）。`debug=true` 时额外记录结构化事件流 + 边界核查：
+开启：用 `/auto-debug <任务描述>` 执行（与 `/auto` 同一条流水线，仅本次运行启用调试）；服务进程设置 `OPENCODE_AUTO_DEBUG=1` 可只开文本日志。调试模式记录结构化事件流 + 边界核查：
 
 - **事件流文件**：运行期间写在系统临时目录 `opencode-auto-debug/<repo目录名>/<taskID>.debug.jsonl`（避免弄脏工作区触发干净检查）；run 走到收尾时拷回 `.agents/.plans/<taskID>.debug.jsonl` 并 force-add 提交入 git（`auto(<id>): debug log`），提前抛错终止的运行只保留临时目录里的日志。每行一个 JSON 事件，含 `ts`。覆盖 `task.start/end`、`repo.gitInit`、`emptyCommit.ask/answered/timeout`、`plan.start/boundary/done/committed`、`unit.start`、`unit.boundary`（executor 改动 vs 声明清单）、`verifier.boundary`（验收期间工作区快照对比）、`unit.verdict`（含 override 标记）、`unit.lines`（每文件新增行范围 + 单元提交 SHA）、`unit.merged`、`unit.done/failed/mergeConflict`。
 - **子代理越界判定**（仅 debug 模式）：executor 改动超出单元 `files` 声明（构建产物 `__pycache__/`、`target/`、`node_modules/`、`.pyc` 除外），或 verifier 在验收期间改动了工作区文件，则该轮判定被覆盖为 `INCOMPLETE + IMPL_GAP` 并打回 executor；规划阶段同样记录越界文件（仅记录）。

@@ -12,7 +12,6 @@ export function createOrchestrator(ctx, opts) {
   const rootDir = ctx.location.directory;
   const projectID = ctx.location.project?.id;
   const timeout = opts.sessionTimeoutMs ?? 15 * 60 * 1000;
-  L.setDebug(opts.debug === true);
 
   // Keep the user's original session title and mirror auto status as a suffix:
   // "<original> · auto ⏳ <progress>" / "<original> · auto ✅ n/m".
@@ -47,15 +46,15 @@ export function createOrchestrator(ctx, opts) {
   }
 
   // --- debug mode: structured flow log + boundary enforcement ------------
-  let debugPath = null;
-  let currentTaskId = null;
-  async function dlog(event, data = {}) {
-    if (!opts.debug || !debugPath) return;
+  // Debug state is per run (not shared): /auto and /auto-debug can run
+  // concurrently in the same location with different modes.
+  async function dlog(dbg, event, data = {}) {
+    if (!dbg?.enabled || !dbg.path) return;
     const line = JSON.stringify({ ts: new Date().toISOString(), event, ...data });
     L.trace(line);
     try {
-      await fs.mkdir(path.dirname(debugPath), { recursive: true });
-      await fs.appendFile(debugPath, line + "\n");
+      await fs.mkdir(path.dirname(dbg.path), { recursive: true });
+      await fs.appendFile(dbg.path, line + "\n");
     } catch {}
   }
 
@@ -323,7 +322,7 @@ export function createOrchestrator(ctx, opts) {
     }
     st.worktree = wt.directory;
     st.branch = `auto/${ctxState.taskID}/${unit.id}`;
-    await dlog("unit.start", {
+    await dlog(ctxState.dbg, "unit.start", {
       unit: unit.id, type: unit.type || "impl", worktree: wt.directory,
       files: declaredFiles(unit, wt.directory), deps: unit.deps || [],
     });
@@ -372,12 +371,12 @@ export function createOrchestrator(ctx, opts) {
       let boundaryViolations = [];
       let verifierBefore = "";
       let verifierModified = false;
-      if (opts.debug) {
+      if (ctxState.dbg.enabled) {
         const changed = await L.gitChangedFiles(wt.directory);
         const declaredNow = declaredFiles(current, wt.directory);
         const allowed = new Set(declaredNow);
         boundaryViolations = changed.filter((f) => !allowed.has(f) && !isArtifactPath(f));
-        await dlog("unit.boundary", {
+        await dlog(ctxState.dbg, "unit.boundary", {
           unit: unit.id, round, phase: "executor",
           ok: boundaryViolations.length === 0, changed, declared: declaredNow, violations: boundaryViolations,
         });
@@ -385,17 +384,17 @@ export function createOrchestrator(ctx, opts) {
       }
 
       const verdictText = await ask(verifier, await verifierPrompt(current, summary, round));
-      if (opts.debug) {
+      if (ctxState.dbg.enabled) {
         const afterV = await L.gitStatusPorcelain(wt.directory);
         verifierModified = afterV !== verifierBefore;
-        await dlog("verifier.boundary", {
+        await dlog(ctxState.dbg, "verifier.boundary", {
           unit: unit.id, round, ok: !verifierModified,
           ...(verifierModified ? { before: verifierBefore, after: afterV } : {}),
         });
       }
       let v = L.parseVerdict(verdictText);
       let verdictOverride = false;
-      if (opts.debug && (boundaryViolations.length || verifierModified)) {
+      if (ctxState.dbg.enabled && (boundaryViolations.length || verifierModified)) {
         const details = [
           ...boundaryViolations.map((f) => `越界文件（不在单元声明内）: ${f}`),
           ...(verifierModified ? ["verifier 在验收期间修改了工作区文件"] : []),
@@ -403,14 +402,14 @@ export function createOrchestrator(ctx, opts) {
         v = { verdict: "INCOMPLETE", gapType: "IMPL_GAP", raw: `DEBUG 边界违规:\n${details}\n\n${v.raw}` };
         verdictOverride = true;
       }
-      await dlog("unit.verdict", {
+      await dlog(ctxState.dbg, "unit.verdict", {
         unit: unit.id, round, verdict: v.verdict, gapType: v.gapType, override: verdictOverride,
       });
       if (v.verdict === "DONE") {
         try {
           const declared = declaredFiles(unit, wt.directory);
           let debugRanges = null;
-          if (opts.debug) {
+          if (ctxState.dbg.enabled) {
             await L.gitStagePaths(wt.directory, declared);
             const all = await L.gitDiffRanges(wt.directory);
             debugRanges = {};
@@ -418,8 +417,8 @@ export function createOrchestrator(ctx, opts) {
           }
           await L.gitCommit(wt.directory, `auto(${ctxState.taskID}): ${unit.id} ${unit.type || "impl"}`, true, declared);
           const wtHead = await L.gitHead(wt.directory);
-          if (opts.debug) {
-            await dlog("unit.lines", { unit: unit.id, commit: wtHead, ranges: debugRanges || {} });
+          if (ctxState.dbg.enabled) {
+            await dlog(ctxState.dbg, "unit.lines", { unit: unit.id, commit: wtHead, ranges: debugRanges || {} });
           }
           if (ctxState.abort.reason) {
             st.status = "failed";
@@ -439,7 +438,7 @@ export function createOrchestrator(ctx, opts) {
             st.status = "failed";
             st.error = `merge conflict: ${merged.conflicts.join(", ") || merged.output}`;
             ctxState.abort.reason = `merge conflict on ${unit.id}`;
-            await dlog("unit.mergeConflict", { unit: unit.id, conflicts: merged.conflicts });
+            await dlog(ctxState.dbg, "unit.mergeConflict", { unit: unit.id, conflicts: merged.conflicts });
             await L.gitResetHard(rootDir);
             await report(`${unit.id} 合并冲突，已停止并保留 worktree: ${wt.directory}\n冲突文件: ${st.error}`);
             return;
@@ -458,9 +457,9 @@ export function createOrchestrator(ctx, opts) {
           await L.gitCommitStaged(rootDir, `auto(${ctxState.taskID}): merge ${unit.id}`);
           st.status = "done";
           st.commit = await L.gitHead(rootDir).catch(() => "");
-          await dlog("unit.merged", { unit: unit.id, mergeCommit: st.commit, unitCommit: wtHead });
+          await dlog(ctxState.dbg, "unit.merged", { unit: unit.id, mergeCommit: st.commit, unitCommit: wtHead });
           await removeWorktree(wt).catch(() => {});
-          await dlog("unit.done", { unit: unit.id, rounds: round, commit: st.commit });
+          await dlog(ctxState.dbg, "unit.done", { unit: unit.id, rounds: round, commit: st.commit });
           await report(`${unit.id} 完成并合并 (第 ${round} 轮验收)`);
           return;
         } catch (e) {
@@ -474,7 +473,7 @@ export function createOrchestrator(ctx, opts) {
       if (v.verdict !== "INCOMPLETE") {
         st.status = "failed";
         st.error = `verifier returned no verdict: ${v.raw.slice(0, 200)}`;
-        await dlog("unit.failed", { unit: unit.id, reason: "no-verdict", raw: v.raw.slice(0, 300) });
+        await dlog(ctxState.dbg, "unit.failed", { unit: unit.id, reason: "no-verdict", raw: v.raw.slice(0, 300) });
         await report(`${unit.id} 验收结果无法解析，已保留 worktree: ${wt.directory}`);
         return;
       }
@@ -486,16 +485,16 @@ export function createOrchestrator(ctx, opts) {
 
     st.status = "failed";
     st.error = `not done after ${opts.maxVerifyRounds} rounds; last gaps:\n${gaps}`;
-    await dlog("unit.failed", { unit: unit.id, reason: "rounds-exhausted", gaps: String(gaps).slice(0, 500) });
+    await dlog(ctxState.dbg, "unit.failed", { unit: unit.id, reason: "rounds-exhausted", gaps: String(gaps).slice(0, 500) });
     await report(`${unit.id} ${opts.maxVerifyRounds} 轮后仍未完成，已保留 worktree: ${wt.directory}\n${gaps}`);
   }
 
   // A fresh repo needs an initial commit before any worktree can be created.
   // Ask through the root session (switched to plan) question tool; the plugin
   // ctx has no form API in this runtime. Throws with guidance on no/timeout.
-  async function askEmptyCommit() {
+  async function askEmptyCommit(dbg) {
     const waitMs = opts.askTimeoutMs ?? 5 * 60 * 1000;
-    await dlog("emptyCommit.ask");
+    await dlog(dbg, "emptyCommit.ask");
     await ctx.session.update({ sessionID: rootSessionID, title: titleWith("⏳", "等待确认是否创建空 commit") }).catch(() => {});
     await report("等待用户确认是否创建空 commit");
     let text = "";
@@ -511,7 +510,7 @@ export function createOrchestrator(ctx, opts) {
         waitMs,
       );
     } catch (e) {
-      await dlog("emptyCommit.timeout", { error: String(e?.message || e) });
+      await dlog(dbg, "emptyCommit.timeout", { error: String(e?.message || e) });
       throw new Error(
         `等待用户确认创建空 commit 超时（${Math.round(waitMs / 1000)}s）或确认失败：${e?.message || e}。` +
           `需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。`,
@@ -525,16 +524,16 @@ export function createOrchestrator(ctx, opts) {
       );
     }
     if (m[1].toLowerCase() === "yes") {
-      await dlog("emptyCommit.answered", { answer: true });
+      await dlog(dbg, "emptyCommit.answered", { answer: true });
       return true;
     }
-    await dlog("emptyCommit.answered", { answer: false });
+    await dlog(dbg, "emptyCommit.answered", { answer: false });
     throw new Error(
       "用户选择不创建空 commit，已停止。需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。",
     );
   }
 
-  async function run(sessionID, taskText) {
+  async function run(sessionID, taskText, { debug = false } = {}) {
     rootSessionID = sessionID;
     rootBaseTitle = "";
     try {
@@ -542,12 +541,17 @@ export function createOrchestrator(ctx, opts) {
       if (typeof info?.title === "string") rootBaseTitle = info.title;
     } catch {}
     const id = L.taskID(taskText);
-    currentTaskId = id;
+    const dbg = { enabled: debug === true, path: null };
+    // Only ever turn the text trace on; OPENCODE_AUTO_DEBUG=1 stays effective
+    // for normal runs and is not switched off by them.
+    if (dbg.enabled) L.setDebug(true);
     // Debug log lives outside the repo during the run so its creation cannot
     // dirty the clean-tree checks; it is copied into .agents/.plans/ and
     // force-committed at the end (see below).
-    debugPath = opts.debug ? path.join(os.tmpdir(), "opencode-auto-debug", path.basename(rootDir) || "project", `${id}.debug.jsonl`) : null;
-    await dlog("task.start", {
+    if (dbg.enabled) {
+      dbg.path = path.join(os.tmpdir(), "opencode-auto-debug", path.basename(rootDir) || "project", `${id}.debug.jsonl`);
+    }
+    await dlog(dbg, "task.start", {
       task: id, goal: String(taskText).slice(0, 200), rootDir,
       maxConcurrent: opts.maxConcurrent, maxVerifyRounds: opts.maxVerifyRounds,
     });
@@ -559,10 +563,10 @@ export function createOrchestrator(ctx, opts) {
       }
       await report(`当前目录不是 git 仓库，已自动执行 git init：${rootDir}`);
       await L.gitInit(rootDir);
-      await dlog("repo.gitInit", { dir: rootDir });
+      await dlog(dbg, "repo.gitInit", { dir: rootDir });
     }
     if (!(await L.gitHasHead(rootDir))) {
-      await askEmptyCommit();
+      await askEmptyCommit(dbg);
       await L.gitCommitEmpty(rootDir, "auto: initial commit");
       await report("已创建空 commit 作为初始基线");
     }
@@ -572,22 +576,22 @@ export function createOrchestrator(ctx, opts) {
 
     const planDir = path.join(rootDir, ".agents", ".plans");
     await fs.mkdir(planDir, { recursive: true });
-    await dlog("plan.start", { task: id, mode: "main-plan" });
+    await dlog(dbg, "plan.start", { task: id, mode: "main-plan" });
     await askPlanner(await planPrompt(taskText, id, planDir));
-    if (opts.debug) {
+    if (dbg.enabled) {
       const changed = await L.gitChangedFiles(rootDir);
       const violations = changed.filter((f) => !f.startsWith(".agents/.plans/"));
-      await dlog("plan.boundary", { ok: violations.length === 0, changed, violations });
+      await dlog(dbg, "plan.boundary", { ok: violations.length === 0, changed, violations });
     }
     await writePlansGitignore();
     await report(`规划完成，写入 .agents/.plans/${id}.md 与 ${id}.json`);
     try {
       await L.gitCommitPaths(rootDir, `auto(${id}): plan`, [".agents/.plans"]);
     } catch {}
-    await dlog("plan.committed", { commit: await L.gitHead(rootDir).catch(() => "") });
+    await dlog(dbg, "plan.committed", { commit: await L.gitHead(rootDir).catch(() => "") });
 
     let plan = await readPlan(id);
-    await dlog("plan.done", { units: plan.units.map((u) => ({ id: u.id, type: u.type || "impl", files: u.files || [], deps: u.deps || [] })) });
+    await dlog(dbg, "plan.done", { units: plan.units.map((u) => ({ id: u.id, type: u.type || "impl", files: u.files || [], deps: u.deps || [] })) });
     let missing = await missingUnitFiles(plan);
     if (missing.length) {
       await askPlanner([
@@ -602,7 +606,7 @@ export function createOrchestrator(ctx, opts) {
       }
     }
     const st = new Map();
-    const ctxState = { taskID: id, taskText, abort: { reason: "" }, planDir, get: (k) => st.get(k) };
+    const ctxState = { taskID: id, taskText, abort: { reason: "" }, planDir, dbg, get: (k) => st.get(k) };
     for (const u of plan.units) st.set(u.id, { unit: u, status: "todo", rounds: 0 });
 
     const done = () => [...st.values()].filter((s) => s.status === "done").length;
@@ -625,7 +629,7 @@ export function createOrchestrator(ctx, opts) {
     }
 
     const lines = [...st.entries()].map(([uid, s]) => `${uid}: ${s.status}${s.error ? ` (${s.error})` : ""}`);
-    await dlog("task.end", { task: id, done: done(), total: plan.units.length, failed: failed(), lines });
+    await dlog(dbg, "task.end", { task: id, done: done(), total: plan.units.length, failed: failed(), lines });
     await report(`任务 ${id} 结束\n${lines.join("\n")}`);
     // Final title must be written after the last report(), which mirrors
     // progress onto the title as `auto ⏳ ...`.
@@ -633,12 +637,12 @@ export function createOrchestrator(ctx, opts) {
     await ctx.session
       .update({ sessionID, title: titleWith(mark, `${done()}/${plan.units.length}`) })
       .catch(() => {});
-    if (opts.debug) {
+    if (dbg.enabled) {
       // Persist the debug log into git history (plans dir is gitignored, so force-add).
       try {
         const dest = path.join(rootDir, ".agents", ".plans", `${id}.debug.jsonl`);
         await fs.mkdir(path.dirname(dest), { recursive: true });
-        await fs.copyFile(debugPath, dest);
+        await fs.copyFile(dbg.path, dest);
         await L.gitCommitPaths(rootDir, `auto(${id}): debug log`, [`.agents/.plans/${id}.debug.jsonl`], true);
       } catch {}
     }
@@ -649,17 +653,6 @@ export function createOrchestrator(ctx, opts) {
   // mark the preserved-title form instead of a bare "auto ❌".
   run.setFailureTitle = async (sessionID) => {
     await ctx.session.update({ sessionID, title: titleWith("❌", "") }).catch(() => {});
-  };
-
-  // Runtime debug toggle used by the /auto-debug command. opts is shared by
-  // reference, so this affects subsequent runs of this location's orchestrator.
-  run.setDebugMode = async (enabled) => {
-    opts.debug = !!enabled;
-    L.setDebug(!!enabled);
-    if (enabled && currentTaskId && !debugPath) {
-      debugPath = path.join(os.tmpdir(), "opencode-auto-debug", path.basename(rootDir) || "project", `${currentTaskId}.debug.jsonl`);
-    }
-    return !!enabled;
   };
 
   return run;
