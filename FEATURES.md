@@ -96,6 +96,7 @@ auto-orchestrator/
 - 命令回调在服务端执行，不产生主会话的 agent 轮次。
 - 空参数只会在收件箱写一条用法提示。
 - 同一会话不要并发执行多个 `/auto`（收尾会改会话标题）；不同会话可并行，任务 ID 不同、worktree 不冲突。
+- 同一插件还注册了 `/auto-debug [on|off]`：运行时开关调试模式（无参数切换），作用于当前 location 的编排器实例，对后续 `/auto` 生效；反馈写在会话标题后缀 `· debug:on/off` 与收件箱中。
 
 ## 5. 端到端流程
 
@@ -282,7 +283,7 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 | `sessionTimeoutMs` | number | `900000` | 单次 `ask` 的等待上限（含规划） |
 | `askTimeoutMs` | number | `300000` | 等待用户确认创建空 commit 的上限 |
 | `integrationCommand` | string | `""` | 每单元合并后执行的检查命令；失败回滚该单元 |
-| `debug` | boolean | `false` | 写 `/tmp/auto-orch.log` 调试日志 |
+| `debug` | boolean | `false` | 调试模式（也可运行时用 `/auto-debug` 开关）；含结构化事件流与越界核查，见 §11 |
 | `models.planner` | string | 未设置 | `provider/model`；未设置时用 agent/父会话模型 |
 | `models.executor` | string | 未设置 | 同上 |
 | `models.verifier` | string | 未设置 | 同上 |
@@ -350,7 +351,7 @@ ctx.session.synthetic({ sessionID, text: "[auto] ...", resume: false })
 
 ## 11. 调试（debug 模式）
 
-开启：`options.debug = true`（或服务进程 `OPENCODE_AUTO_DEBUG=1` 只开文本日志）。`debug=true` 时额外记录结构化事件流 + 边界核查：
+开启：`options.debug = true`、会话内 `/auto-debug [on|off]`、或服务进程 `OPENCODE_AUTO_DEBUG=1`（只开文本日志）。命令开关只影响当前 location 的编排器实例与后续运行（运行中开启也会补建当次日志路径）。`debug=true` 时额外记录结构化事件流 + 边界核查：
 
 - **事件流文件**：运行期间写在系统临时目录 `opencode-auto-debug/<repo目录名>/<taskID>.debug.jsonl`（避免弄脏工作区触发干净检查）；run 走到收尾时拷回 `.agents/.plans/<taskID>.debug.jsonl` 并 force-add 提交入 git（`auto(<id>): debug log`），提前抛错终止的运行只保留临时目录里的日志。每行一个 JSON 事件，含 `ts`。覆盖 `task.start/end`、`repo.gitInit`、`emptyCommit.ask/answered/timeout`、`plan.start/boundary/done/committed`、`unit.start`、`unit.boundary`（executor 改动 vs 声明清单）、`verifier.boundary`（验收期间工作区快照对比）、`unit.verdict`（含 override 标记）、`unit.lines`（每文件新增行范围 + 单元提交 SHA）、`unit.merged`、`unit.done/failed/mergeConflict`。
 - **子代理越界判定**（仅 debug 模式）：executor 改动超出单元 `files` 声明（构建产物 `__pycache__/`、`target/`、`node_modules/`、`.pyc` 除外），或 verifier 在验收期间改动了工作区文件，则该轮判定被覆盖为 `INCOMPLETE + IMPL_GAP` 并打回 executor；规划阶段同样记录越界文件（仅记录）。

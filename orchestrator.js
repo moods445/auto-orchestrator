@@ -48,6 +48,7 @@ export function createOrchestrator(ctx, opts) {
 
   // --- debug mode: structured flow log + boundary enforcement ------------
   let debugPath = null;
+  let currentTaskId = null;
   async function dlog(event, data = {}) {
     if (!opts.debug || !debugPath) return;
     const line = JSON.stringify({ ts: new Date().toISOString(), event, ...data });
@@ -541,6 +542,7 @@ export function createOrchestrator(ctx, opts) {
       if (typeof info?.title === "string") rootBaseTitle = info.title;
     } catch {}
     const id = L.taskID(taskText);
+    currentTaskId = id;
     // Debug log lives outside the repo during the run so its creation cannot
     // dirty the clean-tree checks; it is copied into .agents/.plans/ and
     // force-committed at the end (see below).
@@ -647,6 +649,17 @@ export function createOrchestrator(ctx, opts) {
   // mark the preserved-title form instead of a bare "auto ❌".
   run.setFailureTitle = async (sessionID) => {
     await ctx.session.update({ sessionID, title: titleWith("❌", "") }).catch(() => {});
+  };
+
+  // Runtime debug toggle used by the /auto-debug command. opts is shared by
+  // reference, so this affects subsequent runs of this location's orchestrator.
+  run.setDebugMode = async (enabled) => {
+    opts.debug = !!enabled;
+    L.setDebug(!!enabled);
+    if (enabled && currentTaskId && !debugPath) {
+      debugPath = path.join(os.tmpdir(), "opencode-auto-debug", path.basename(rootDir) || "project", `${currentTaskId}.debug.jsonl`);
+    }
+    return !!enabled;
   };
 
   return run;

@@ -68,6 +68,36 @@ export default Plugin.define({
           }
         },
       });
+
+      editor.add({
+        name: "auto-debug",
+        description: "开关 /auto 调试模式：/auto-debug [on|off]，无参数切换",
+        execute: async ({ sessionID, prompt }) => {
+          const arg = (typeof prompt?.text === "string" ? prompt.text.trim().toLowerCase() : "").split(/\s+/)[0] || "";
+          let enabled;
+          if (arg === "on" || arg === "true" || arg === "1") enabled = true;
+          else if (arg === "off" || arg === "false" || arg === "0") enabled = false;
+          else enabled = !opts.debug;
+          if (typeof orchestrate.setDebugMode === "function") {
+            await orchestrate.setDebugMode(enabled).catch(() => {});
+          } else {
+            opts.debug = enabled;
+          }
+          const state = enabled ? "on" : "off";
+          try {
+            const got = await ctx.session.get({ sessionID }).catch(() => null);
+            const info = got && typeof got === "object" && "data" in got ? got.data : got;
+            let t = typeof info?.title === "string" ? info.title.trim() : "";
+            t = t.replace(/ · debug:(on|off)$/, "");
+            const base = t && !t.startsWith("auto ") && !t.startsWith("auto ⏳") && !t.startsWith("auto ✅") && !t.startsWith("auto ❌") ? t : "";
+            const title = base ? `${base} · debug:${state}` : `debug:${state}`;
+            await ctx.session.update({ sessionID, title: title.slice(0, 100) }).catch(() => {});
+          } catch {}
+          await ctx.session
+            .synthetic({ sessionID, text: `[auto] debug 已${enabled ? "开启" : "关闭"}（对后续 /auto 生效）`, resume: false })
+            .catch(() => {});
+        },
+      });
     });
   },
 });
