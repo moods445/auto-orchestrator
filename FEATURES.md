@@ -24,7 +24,7 @@ OpenCode V2 插件，把「规划 → 按依赖并行执行 → 独立验收 →
 | 原则 | 实现 |
 |---|---|
 | 计划由代码持有 | `plan.json` + 每单元规格文件；DAG 由插件拓扑排序 |
-| 写隔离 | planner 和每个执行单元各自一个 git worktree |
+| 写隔离 | 规划在根会话以临时会话权限限定 `.agents/.plans/**`；每个执行单元各自一个 git worktree |
 | 验收独立 | verifier 会话只读核对，输出 `VERDICT` / `GAP_TYPE` |
 | 失败可路由 | `PLAN_GAP` 回 planner 重拆，`IMPL_GAP` 回原 executor 修 |
 | 合并可回滚 | 每单元一次 squash；冲突即停并保留现场 |
@@ -103,8 +103,8 @@ auto-orchestrator/
 flowchart TD
   A["/auto 任务"] --> B{"git 仓库且干净?"}
   B -- 否 --> X["报错，写入收件箱"]
-  B -- 是 --> C["planner worktree：只写计划"]
-  C --> D["回拷 .agents/.plans + 计划提交"]
+  B -- 是 --> C["主会话(plan)：只写计划"]
+  C --> D[".agents/.plans + 计划提交"]
   D --> E{"单元规格齐全?"}
   E -- 否 --> F["planner 补写一次"]
   F --> E
@@ -124,16 +124,16 @@ flowchart TD
 ### 5.1 前置检查
 
 1. 若当前目录不是 git 仓库，自动执行 `git init`（`requireGit=false` 时改为直接报错）；随后检查是否有初始提交（`HEAD`）。
-2. 若没有初始提交，用一个短生命周期 planner 子会话通过 `question` 工具询问用户是否创建空 commit（选项默认同意）：
+2. 若没有初始提交，用根会话（切到主代理 `plan`）的 `question` 工具询问用户是否创建空 commit（选项默认同意）：
    - 同意 → 自动创建 `auto: initial commit` 并继续；
-   - 拒绝 / 超时（`askTimeoutMs`）/ 子代理未确认 → 停止，标题显示 `auto ❌`，收件箱给出手动命令；
+   - 拒绝 / 超时（`askTimeoutMs`）/ 未确认 → 停止，标题显示失败状态，收件箱给出手动命令；
    - 表单中的跟踪文件不会被空 commit 带入，下一步的干净检查仍会拦截。
 3. `git status --porcelain` 必须为空（忽略文件不算脏），否则拒绝启动，避免合并误伤。
 
 ### 5.2 规划阶段
 
-- 建一个独立 worktree：`auto-<taskID>-plan`。
-- planner 会话移动到该 worktree，只允许写：
+- 规划由**交互会话本身**执行：插件把根会话切到主代理 `plan`（模型按 `models.planner` 切换），并临时下发会话权限（仅允许写 `.agents/.plans/**`，其余 edit 拒绝）；规划结束恢复原 agent、模型与权限。多次规划调用串行排队（共用同一根会话）。
+- 只允许写：
 
 ```text
 .agents/.plans/
@@ -143,8 +143,8 @@ flowchart TD
 └── <taskID>-<unitID>.md # 每个单元的规格
 ```
 
-- 提示词严禁 planner 写实现文件、改仓库已有文件。
-- planner 结束后，插件**只回拷** `.agents/.plans` 到主仓库，planner 在 worktree 里产生的其他文件会被丢弃。
+- 提示词严禁 planner 写实现文件、改仓库已有文件；会话权限也只放行 `.agents/.plans/**` 的 edit。
+- 计划直接写在主仓库的 `.agents/.plans/`，不需要回拷。
 - `.agents/.plans/.gitignore` 由插件统一重写为：
 
 ```gitignore
@@ -225,7 +225,6 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 
 ### 5.7 收尾
 
-- 成功（无 failed、无 abort）时删除 planner worktree；有失败时保留，便于排查。
 - 成功的单元 worktree 在合并后立即删除。
 - 会话标题改为 `auto ✅ n/m`（全部成功）或 `auto ❌ n/m`（有失败/中止）——这是不唤醒主会话也能立即看到的进度面。启动即失败（如非 git 仓库、工作区脏）时没有 `n/m`，命令回调直接把标题设为 `auto ❌`。
 - 收件箱追加最终报告：`U1: done`、`U2: failed (原因)`。
@@ -297,8 +296,7 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 ## 8. 会话与模型
 
 ```text
-主会话（发起 /auto）
-└── plan:<taskID>             planner，位于 planner worktree
+主会话（发起 /auto；规划阶段临时切到主代理 plan，结束恢复）
 └── exec:U1 / verify:U1       U1 的 executor / verifier，位于 U1 worktree
 └── exec:U2 / verify:U2       U2 的 executor / verifier，位于 U2 worktree
 ```

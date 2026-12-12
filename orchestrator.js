@@ -46,6 +46,53 @@ export function createOrchestrator(ctx, opts) {
     return s;
   }
 
+  // Planning is done by the interactive (root) session itself, switched to
+  // the primary `plan` agent for the duration of the ask. The built-in plan
+  // agent may only edit ~/.opencode/plan/*, so session-scoped permissions
+  // temporarily allow writing `.agents/.plans/**` (deny everything else).
+  // Original agent and permissions are restored afterwards. Asks are
+  // serialized because they all share the one root session.
+  let plannerChain = Promise.resolve();
+  function askPlanner(text, timeoutMs) {
+    const task = async () => {
+      const info = L.unwrap(await ctx.session.get({ sessionID: rootSessionID }).catch(() => null));
+      const prevAgent = info?.agent;
+      const prevPerms = info?.permissions;
+      const prevModel = info?.model;
+      await ctx.session.switchAgent({ sessionID: rootSessionID, agent: "plan" }).catch(() => {});
+      const planModel = L.parseModel(opts.models?.planner);
+      if (planModel) await ctx.session.switchModel({ sessionID: rootSessionID, model: planModel }).catch(() => {});
+      const planDir = path.join(rootDir, ".agents", ".plans");
+      await ctx.session
+        .update({
+          sessionID: rootSessionID,
+          permissions: [
+            { action: "edit", resource: "*", effect: "deny" },
+            { action: "edit", resource: path.join(planDir, "**"), effect: "allow" },
+            { action: "edit", resource: ".agents/.plans/**", effect: "allow" },
+            { action: "edit", resource: ".agents/.plans/*", effect: "allow" },
+          ],
+        })
+        .catch(() => {});
+      try {
+        return await ask({ id: rootSessionID }, text, timeoutMs);
+      } finally {
+        if (prevAgent && prevAgent !== "plan") {
+          await ctx.session.switchAgent({ sessionID: rootSessionID, agent: prevAgent }).catch(() => {});
+        }
+        if (planModel && prevModel?.providerID && prevModel?.id) {
+          await ctx.session
+            .switchModel({ sessionID: rootSessionID, model: { providerID: prevModel.providerID, id: prevModel.id } })
+            .catch(() => {});
+        }
+        await ctx.session.update({ sessionID: rootSessionID, permissions: prevPerms ?? [] }).catch(() => {});
+      }
+    };
+    const p = plannerChain.then(task, task);
+    plannerChain = p.catch(() => {});
+    return p;
+  }
+
   // Managed worktrees first; plain git worktree fallback when ctx.worktree
   // cannot serve the location yet (e.g. repo was git-init'ed in this same run
   // and the saved project inventory has no source directory).
@@ -112,9 +159,9 @@ export function createOrchestrator(ctx, opts) {
 
   async function planPrompt(taskText, id, dir) {
     return [
-      "你是规划阶段的子 agent。为下面任务产出【任务计划】，不是编码计划。",
+      "你是规划阶段的主代理（plan），当前就是用户正在交互的会话本身。",
       `任务ID：${id}（必须使用这个 ID 作为文件名）。`,
-      `你当前的工作目录只用于写计划文件，不得在其中创建或修改任何其他文件。`,
+      `你只能写入 \`.agents/.plans/\` 下的计划文件，不得创建或修改任何其他文件。`,
       "",
       "硬约束：",
       "- 只描述要达成什么、范围、依赖、怎么算完成；禁止贴代码、函数签名、行号、具体改法、grep 命令。",
@@ -180,17 +227,11 @@ export function createOrchestrator(ctx, opts) {
   }
 
   // The planner runs in its own worktree; only plan artifacts may reach the repo.
-  async function syncPlans(planDir) {
-    const from = path.join(planDir, ".agents", ".plans");
+  // The plugin owns this file: a malformed planner .gitignore would leak plan
+  // files into commits and break the clean-tree check before merging.
+  async function writePlansGitignore() {
     const to = path.join(rootDir, ".agents", ".plans");
     await fs.mkdir(to, { recursive: true });
-    const entries = await fs.readdir(from).catch(() => []);
-    for (const name of entries) {
-      if (name === ".gitignore") continue;
-      await fs.cp(path.join(from, name), path.join(to, name), { recursive: true, force: true });
-    }
-    // Always own this file: a malformed planner .gitignore would leak plan files
-    // into commits and break the clean-tree check before merging.
     await fs.writeFile(
       path.join(to, ".gitignore"),
       "# 本目录存放 OpenCode 工作流生成的任务计划，非源码\n*\n!.gitignore\n",
@@ -206,7 +247,7 @@ export function createOrchestrator(ctx, opts) {
     return missing;
   }
 
-  async function runUnit(unit, ctxState, planner) {
+  async function runUnit(unit, ctxState) {
     const st = ctxState.get(unit.id);
     let wt;
     let executor;
@@ -260,13 +301,12 @@ export function createOrchestrator(ctx, opts) {
       if (round === 1) {
         summary = await ask(executor, await executorPrompt(unit, ctxState.taskText, unit._file, 1, ""));
       } else if (gapType === "PLAN_GAP") {
-        await ask(planner, [
+        await askPlanner([
           `单元 ${unit.id} 的验收判定为 PLAN_GAP，请只更新该单元的计划文件与 plan.json 中对应条目。`,
           `缺口：\n${gaps}`,
           `任务ID：${ctxState.taskID}。不要改动其他单元。`,
         ].join("\n"));
         try {
-          await syncPlans(ctxState.planWtDir);
           const fresh = await readPlan(ctxState.taskID);
           const next = fresh.units.find((u) => u.id === unit.id);
           if (next) {
@@ -365,17 +405,15 @@ export function createOrchestrator(ctx, opts) {
   }
 
   // A fresh repo needs an initial commit before any worktree can be created.
-  // Ask through a short-lived planner session's question tool (the plugin ctx
-  // has no form API in this runtime). Throws with guidance on no/timeout.
+  // Ask through the root session (switched to plan) question tool; the plugin
+  // ctx has no form API in this runtime. Throws with guidance on no/timeout.
   async function askEmptyCommit() {
     const waitMs = opts.askTimeoutMs ?? 5 * 60 * 1000;
     await ctx.session.update({ sessionID: rootSessionID, title: titleWith("⏳", "等待确认是否创建空 commit") }).catch(() => {});
     await report("等待用户确认是否创建空 commit");
-    const asker = await spawn("planner", opts.models?.planner, "ask:empty-commit", rootDir);
     let text = "";
     try {
-      text = await ask(
-        asker,
+      text = await askPlanner(
         [
           "你是确认助手，只做这一件事，不要修改任何文件，不要执行任何 git 或 shell 命令。",
           "必须使用 question 工具向用户提问，问题只有一个：「已 git init。自动流程需要一个初始提交作为 worktree 基线，是否创建空 commit 并继续？」",
@@ -394,7 +432,7 @@ export function createOrchestrator(ctx, opts) {
     const m = String(text || "").match(/EMPTY_COMMIT:\s*(yes|no)\b/i);
     if (!m) {
       throw new Error(
-        `无法确认用户是否同意创建空 commit（子代理回复：${String(text || "").slice(0, 200)}）。` +
+        `无法确认用户是否同意创建空 commit（规划回复：${String(text || "").slice(0, 200)}）。` +
           `需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。`,
       );
     }
@@ -430,12 +468,10 @@ export function createOrchestrator(ctx, opts) {
       throw new Error(`工作区不干净：${rootDir}\n请先提交或暂存现有改动，避免合并时误伤。`);
     }
 
-    const plannerWt = await createWorktree(`auto-${id}-plan`);
-    const planDir = path.join(plannerWt.directory, ".agents", ".plans");
+    const planDir = path.join(rootDir, ".agents", ".plans");
     await fs.mkdir(planDir, { recursive: true });
-    const planner = await spawn("planner", opts.models?.planner, `plan:${id}`, plannerWt.directory);
-    await ask(planner, await planPrompt(taskText, id, planDir));
-    await syncPlans(plannerWt.directory);
+    await askPlanner(await planPrompt(taskText, id, planDir));
+    await writePlansGitignore();
     await report(`规划完成，写入 .agents/.plans/${id}.md 与 ${id}.json`);
     try {
       await L.gitCommitPaths(rootDir, `auto(${id}): plan`, [".agents/.plans"]);
@@ -444,12 +480,11 @@ export function createOrchestrator(ctx, opts) {
     let plan = await readPlan(id);
     let missing = await missingUnitFiles(plan);
     if (missing.length) {
-      await ask(planner, [
+      await askPlanner([
         `计划缺少以下单元的规格文件：${missing.join(", ")}。`,
         `请只为这些单元补写 \`${planDir}/${id}-<单元ID>.md\`（目标、范围、契约、验收标准、依赖），并保持 plan.json 一致；不要改动其他内容。`,
         `任务ID：${id}。`,
       ].join("\n"));
-      await syncPlans(plannerWt.directory);
       plan = await readPlan(id);
       missing = await missingUnitFiles(plan);
       if (missing.length) {
@@ -457,7 +492,7 @@ export function createOrchestrator(ctx, opts) {
       }
     }
     const st = new Map();
-    const ctxState = { taskID: id, taskText, abort: { reason: "" }, planDir, planWtDir: plannerWt.directory, get: (k) => st.get(k) };
+    const ctxState = { taskID: id, taskText, abort: { reason: "" }, planDir, get: (k) => st.get(k) };
     for (const u of plan.units) st.set(u.id, { unit: u, status: "todo", rounds: 0 });
 
     const done = () => [...st.values()].filter((s) => s.status === "done").length;
@@ -470,7 +505,7 @@ export function createOrchestrator(ctx, opts) {
       );
       if (!ready.length) break;
       const batch = ready.slice(0, opts.maxConcurrent);
-      await Promise.all(batch.map((u) => runUnit(u, ctxState, planner)));
+      await Promise.all(batch.map((u) => runUnit(u, ctxState)));
     }
 
     const leftovers = [...st.entries()].filter(([, s]) => s.status === "todo");
@@ -480,9 +515,6 @@ export function createOrchestrator(ctx, opts) {
     }
 
     const lines = [...st.entries()].map(([uid, s]) => `${uid}: ${s.status}${s.error ? ` (${s.error})` : ""}`);
-    if (!failed() && !ctxState.abort.reason) {
-      await removeWorktree(plannerWt).catch(() => {});
-    }
     await report(`任务 ${id} 结束\n${lines.join("\n")}`);
     // Final title must be written after the last report(), which mirrors
     // progress onto the title as `auto ⏳ ...`.
