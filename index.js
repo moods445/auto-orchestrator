@@ -50,6 +50,11 @@ export default Plugin.define({
           try {
             await orchestrate(sessionID, text);
           } catch (e) {
+            // Early failures (not a git repo, dirty tree, ...) never reach the
+            // title update at the end of run(), and the queued synthetic below
+            // is invisible until the next user turn. Mirror the failure on the
+            // session title so it is visible immediately, without waking an agent.
+            await ctx.session.update({ sessionID, title: "auto ❌" }).catch(() => {});
             await ctx.session.synthetic({
               sessionID,
               text: `[auto] 失败：${e?.message || String(e)}`,
