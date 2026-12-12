@@ -348,11 +348,16 @@ ctx.session.synthetic({ sessionID, text: "[auto] ...", resume: false })
 | 单元 diff 为空 | 视为已完成（no-op 合并） |
 | 命令回调抛错 | 收件箱写入 `[auto] 失败：...` |
 
-## 11. 调试
+## 11. 调试（debug 模式）
 
-- 开启：`options.debug = true` 或服务进程 `OPENCODE_AUTO_DEBUG=1`。
-- 日志：`/tmp/auto-orch.log`，记录 `ask` 开始/提示时间戳/轮询/context 长度/文本长度。
-- 语法检查：`node --check index.js orchestrator.js lib.js`。
+开启：`options.debug = true`（或服务进程 `OPENCODE_AUTO_DEBUG=1` 只开文本日志）。`debug=true` 时额外记录结构化事件流 + 边界核查：
+
+- **事件流文件**：运行期间写在系统临时目录 `opencode-auto-debug/<repo目录名>/<taskID>.debug.jsonl`（避免弄脏工作区触发干净检查）；run 走到收尾时拷回 `.agents/.plans/<taskID>.debug.jsonl` 并 force-add 提交入 git（`auto(<id>): debug log`），提前抛错终止的运行只保留临时目录里的日志。每行一个 JSON 事件，含 `ts`。覆盖 `task.start/end`、`repo.gitInit`、`emptyCommit.ask/answered/timeout`、`plan.start/boundary/done/committed`、`unit.start`、`unit.boundary`（executor 改动 vs 声明清单）、`verifier.boundary`（验收期间工作区快照对比）、`unit.verdict`（含 override 标记）、`unit.lines`（每文件新增行范围 + 单元提交 SHA）、`unit.merged`、`unit.done/failed/mergeConflict`。
+- **子代理越界判定**（仅 debug 模式）：executor 改动超出单元 `files` 声明（构建产物 `__pycache__/`、`target/`、`node_modules/`、`.pyc` 除外），或 verifier 在验收期间改动了工作区文件，则该轮判定被覆盖为 `INCOMPLETE + IMPL_GAP` 并打回 executor；规划阶段同样记录越界文件（仅记录）。
+- **行级溯源**：`unit.lines` 给出单元提交中每文件的新增行范围；合并后主仓库对应行由 squash 提交承载，可用 `git blame <merge提交>` 精确定位到单元。
+- **入 git**：run 正常走到收尾时，debug 日志会被 force-add 提交（`auto(<id>): debug log`），因为计划目录默认被忽略；提前抛错终止的运行只保留本地日志文件。
+- 文本日志：`/tmp/auto-orch.log`（`ask` 开始/提示时间戳/轮询/context 长度/文本长度，以及每条结构化事件）。
+- 语法检查：注意 `node --check` 不查 ESM 解析问题，用真加载验证：`node -e "import('./orchestrator.js')"`。
 - 查看会话树：`GET /api/session?parentID=<rootSessionID>`。
 - 查看收件箱：`GET /api/session/<rootSessionID>/inbox`。
 

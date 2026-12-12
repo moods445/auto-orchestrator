@@ -179,6 +179,14 @@ export async function gitCommitEmpty(dir, message) {
   return run("git", [...IDENT, "commit", "--allow-empty", "-qm", message], dir);
 }
 
+export async function gitStagePaths(dir, paths) {
+  for (const p of paths || []) {
+    try {
+      await run("git", ["add", "-A", "--", p], dir);
+    } catch {}
+  }
+}
+
 export async function gitCommitStaged(dir, message) {
   try {
     return await run("git", [...IDENT, "commit", "-m", message], dir);
@@ -194,8 +202,8 @@ export async function gitCommitStaged(dir, message) {
   }
 }
 
-export async function gitCommitPaths(dir, message, paths) {
-  await run("git", ["add", "--", ...paths], dir);
+export async function gitCommitPaths(dir, message, paths, force = false) {
+  await run("git", ["add", ...(force ? ["--force"] : []), "--", ...paths], dir);
   const args = [...IDENT, "commit", "-m", message];
   try {
     return await run("git", args, dir);
@@ -244,6 +252,60 @@ export async function gitWorktreeRemove(repoDir, wtDir) {
   try {
     await run("git", ["worktree", "prune"], repoDir);
   } catch {}
+}
+
+// --- debug-mode helpers -------------------------------------------------
+
+export async function gitStatusPorcelain(dir) {
+  try {
+    return await run("git", ["status", "--porcelain", "--untracked-files=all"], dir);
+  } catch {
+    return "";
+  }
+}
+
+export function parseChangedFiles(porcelain) {
+  const files = new Set();
+  for (const line of String(porcelain || "").split("\n")) {
+    if (!line.trim()) continue;
+    let p = line.slice(3).trim();
+    if (p.includes(" -> ")) p = p.split(" -> ").pop().trim();
+    p = p.replace(/^"|"$/g, "");
+    if (p) files.add(p);
+  }
+  return [...files].sort();
+}
+
+export async function gitChangedFiles(dir) {
+  return parseChangedFiles(await gitStatusPorcelain(dir));
+}
+
+// Added-line ranges per file for staged changes vs HEAD: {file: [[start,end],...]}
+// Caller stages first (gitStagePaths) so brand-new files are included.
+export async function gitDiffRanges(dir) {
+  let out = "";
+  try {
+    out = await run("git", ["diff", "--cached", "--unified=0", "--no-color", "HEAD", "--"], dir);
+  } catch {
+    return {};
+  }
+  const ranges = {};
+  let file = null;
+  for (const line of out.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      const parts = line.split(" ");
+      const b = parts[parts.length - 1] || "";
+      file = b.startsWith("b/") ? b.slice(2) : b;
+      if (file && !ranges[file]) ranges[file] = [];
+    } else if (file && line.startsWith("@@")) {
+      const m = line.match(/\+(\d+)(?:,(\d+))?/);
+      if (!m) continue;
+      const start = Number(m[1]);
+      const count = m[2] === undefined ? 1 : Number(m[2]);
+      if (count > 0) ranges[file].push([start, start + count - 1]);
+    }
+  }
+  return ranges;
 }
 
 export function unwrap(result) {

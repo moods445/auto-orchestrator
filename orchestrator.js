@@ -46,6 +46,33 @@ export function createOrchestrator(ctx, opts) {
     return s;
   }
 
+  // --- debug mode: structured flow log + boundary enforcement ------------
+  let debugPath = null;
+  async function dlog(event, data = {}) {
+    if (!opts.debug || !debugPath) return;
+    const line = JSON.stringify({ ts: new Date().toISOString(), event, ...data });
+    L.trace(line);
+    try {
+      await fs.mkdir(path.dirname(debugPath), { recursive: true });
+      await fs.appendFile(debugPath, line + "\n");
+    } catch {}
+  }
+
+  function declaredFiles(unit, baseDir) {
+    return (unit.files || [])
+      .map((f) => {
+        if (!path.isAbsolute(f)) return f;
+        const rel = path.relative(baseDir, f);
+        return rel && !rel.startsWith("..") ? rel : null;
+      })
+      .filter(Boolean);
+  }
+
+  const ARTIFACT_PREFIXES = ["__pycache__/", "target/", "node_modules/"];
+  function isArtifactPath(p) {
+    return ARTIFACT_PREFIXES.some((x) => p.startsWith(x)) || p.endsWith(".pyc");
+  }
+
   // Planning is done by the interactive (root) session itself, switched to
   // the primary `plan` agent for the duration of the ask. The built-in plan
   // agent may only edit ~/.opencode/plan/*, so session-scoped permissions
@@ -295,6 +322,10 @@ export function createOrchestrator(ctx, opts) {
     }
     st.worktree = wt.directory;
     st.branch = `auto/${ctxState.taskID}/${unit.id}`;
+    await dlog("unit.start", {
+      unit: unit.id, type: unit.type || "impl", worktree: wt.directory,
+      files: declaredFiles(unit, wt.directory), deps: unit.deps || [],
+    });
     await report(`${unit.id} 开始执行（worktree: ${wt.directory}）`);
 
     executor = await spawn("executor", opts.models?.executor, `exec:${unit.id}`, wt.directory);
@@ -336,19 +367,59 @@ export function createOrchestrator(ctx, opts) {
         summary = await ask(executor, `verifier 判定未通过，请继续修复。缺口：\n${gaps}\n\n${HOT_ZONE_RULE}`);
       }
 
+      // Debug boundary check: executor must only touch declared files.
+      let boundaryViolations = [];
+      let verifierBefore = "";
+      let verifierModified = false;
+      if (opts.debug) {
+        const changed = await L.gitChangedFiles(wt.directory);
+        const declaredNow = declaredFiles(current, wt.directory);
+        const allowed = new Set(declaredNow);
+        boundaryViolations = changed.filter((f) => !allowed.has(f) && !isArtifactPath(f));
+        await dlog("unit.boundary", {
+          unit: unit.id, round, phase: "executor",
+          ok: boundaryViolations.length === 0, changed, declared: declaredNow, violations: boundaryViolations,
+        });
+        verifierBefore = await L.gitStatusPorcelain(wt.directory);
+      }
+
       const verdictText = await ask(verifier, await verifierPrompt(current, summary, round));
-      const v = L.parseVerdict(verdictText);
+      if (opts.debug) {
+        const afterV = await L.gitStatusPorcelain(wt.directory);
+        verifierModified = afterV !== verifierBefore;
+        await dlog("verifier.boundary", {
+          unit: unit.id, round, ok: !verifierModified,
+          ...(verifierModified ? { before: verifierBefore, after: afterV } : {}),
+        });
+      }
+      let v = L.parseVerdict(verdictText);
+      let verdictOverride = false;
+      if (opts.debug && (boundaryViolations.length || verifierModified)) {
+        const details = [
+          ...boundaryViolations.map((f) => `越界文件（不在单元声明内）: ${f}`),
+          ...(verifierModified ? ["verifier 在验收期间修改了工作区文件"] : []),
+        ].join("\n");
+        v = { verdict: "INCOMPLETE", gapType: "IMPL_GAP", raw: `DEBUG 边界违规:\n${details}\n\n${v.raw}` };
+        verdictOverride = true;
+      }
+      await dlog("unit.verdict", {
+        unit: unit.id, round, verdict: v.verdict, gapType: v.gapType, override: verdictOverride,
+      });
       if (v.verdict === "DONE") {
         try {
-          const declared = (unit.files || [])
-            .map((f) => {
-              if (!path.isAbsolute(f)) return f;
-              const rel = path.relative(wt.directory, f);
-              return rel && !rel.startsWith("..") ? rel : null;
-            })
-            .filter(Boolean);
+          const declared = declaredFiles(unit, wt.directory);
+          let debugRanges = null;
+          if (opts.debug) {
+            await L.gitStagePaths(wt.directory, declared);
+            const all = await L.gitDiffRanges(wt.directory);
+            debugRanges = {};
+            for (const f of declared) if (all[f]) debugRanges[f] = all[f];
+          }
           await L.gitCommit(wt.directory, `auto(${ctxState.taskID}): ${unit.id} ${unit.type || "impl"}`, true, declared);
           const wtHead = await L.gitHead(wt.directory);
+          if (opts.debug) {
+            await dlog("unit.lines", { unit: unit.id, commit: wtHead, ranges: debugRanges || {} });
+          }
           if (ctxState.abort.reason) {
             st.status = "failed";
             st.error = `skipped merge: ${ctxState.abort.reason}`;
@@ -367,6 +438,7 @@ export function createOrchestrator(ctx, opts) {
             st.status = "failed";
             st.error = `merge conflict: ${merged.conflicts.join(", ") || merged.output}`;
             ctxState.abort.reason = `merge conflict on ${unit.id}`;
+            await dlog("unit.mergeConflict", { unit: unit.id, conflicts: merged.conflicts });
             await L.gitResetHard(rootDir);
             await report(`${unit.id} 合并冲突，已停止并保留 worktree: ${wt.directory}\n冲突文件: ${st.error}`);
             return;
@@ -385,7 +457,9 @@ export function createOrchestrator(ctx, opts) {
           await L.gitCommitStaged(rootDir, `auto(${ctxState.taskID}): merge ${unit.id}`);
           st.status = "done";
           st.commit = await L.gitHead(rootDir).catch(() => "");
+          await dlog("unit.merged", { unit: unit.id, mergeCommit: st.commit, unitCommit: wtHead });
           await removeWorktree(wt).catch(() => {});
+          await dlog("unit.done", { unit: unit.id, rounds: round, commit: st.commit });
           await report(`${unit.id} 完成并合并 (第 ${round} 轮验收)`);
           return;
         } catch (e) {
@@ -399,6 +473,7 @@ export function createOrchestrator(ctx, opts) {
       if (v.verdict !== "INCOMPLETE") {
         st.status = "failed";
         st.error = `verifier returned no verdict: ${v.raw.slice(0, 200)}`;
+        await dlog("unit.failed", { unit: unit.id, reason: "no-verdict", raw: v.raw.slice(0, 300) });
         await report(`${unit.id} 验收结果无法解析，已保留 worktree: ${wt.directory}`);
         return;
       }
@@ -410,6 +485,7 @@ export function createOrchestrator(ctx, opts) {
 
     st.status = "failed";
     st.error = `not done after ${opts.maxVerifyRounds} rounds; last gaps:\n${gaps}`;
+    await dlog("unit.failed", { unit: unit.id, reason: "rounds-exhausted", gaps: String(gaps).slice(0, 500) });
     await report(`${unit.id} ${opts.maxVerifyRounds} 轮后仍未完成，已保留 worktree: ${wt.directory}\n${gaps}`);
   }
 
@@ -418,6 +494,7 @@ export function createOrchestrator(ctx, opts) {
   // ctx has no form API in this runtime. Throws with guidance on no/timeout.
   async function askEmptyCommit() {
     const waitMs = opts.askTimeoutMs ?? 5 * 60 * 1000;
+    await dlog("emptyCommit.ask");
     await ctx.session.update({ sessionID: rootSessionID, title: titleWith("⏳", "等待确认是否创建空 commit") }).catch(() => {});
     await report("等待用户确认是否创建空 commit");
     let text = "";
@@ -433,6 +510,7 @@ export function createOrchestrator(ctx, opts) {
         waitMs,
       );
     } catch (e) {
+      await dlog("emptyCommit.timeout", { error: String(e?.message || e) });
       throw new Error(
         `等待用户确认创建空 commit 超时（${Math.round(waitMs / 1000)}s）或确认失败：${e?.message || e}。` +
           `需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。`,
@@ -445,7 +523,11 @@ export function createOrchestrator(ctx, opts) {
           `需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。`,
       );
     }
-    if (m[1].toLowerCase() === "yes") return true;
+    if (m[1].toLowerCase() === "yes") {
+      await dlog("emptyCommit.answered", { answer: true });
+      return true;
+    }
+    await dlog("emptyCommit.answered", { answer: false });
     throw new Error(
       "用户选择不创建空 commit，已停止。需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。",
     );
@@ -459,6 +541,14 @@ export function createOrchestrator(ctx, opts) {
       if (typeof info?.title === "string") rootBaseTitle = info.title;
     } catch {}
     const id = L.taskID(taskText);
+    // Debug log lives outside the repo during the run so its creation cannot
+    // dirty the clean-tree checks; it is copied into .agents/.plans/ and
+    // force-committed at the end (see below).
+    debugPath = opts.debug ? path.join(os.tmpdir(), "opencode-auto-debug", path.basename(rootDir) || "project", `${id}.debug.jsonl`) : null;
+    await dlog("task.start", {
+      task: id, goal: String(taskText).slice(0, 200), rootDir,
+      maxConcurrent: opts.maxConcurrent, maxVerifyRounds: opts.maxVerifyRounds,
+    });
     await report(`开始任务 ${id}`);
 
     if (!(await L.gitIsRepo(rootDir))) {
@@ -467,6 +557,7 @@ export function createOrchestrator(ctx, opts) {
       }
       await report(`当前目录不是 git 仓库，已自动执行 git init：${rootDir}`);
       await L.gitInit(rootDir);
+      await dlog("repo.gitInit", { dir: rootDir });
     }
     if (!(await L.gitHasHead(rootDir))) {
       await askEmptyCommit();
@@ -479,14 +570,22 @@ export function createOrchestrator(ctx, opts) {
 
     const planDir = path.join(rootDir, ".agents", ".plans");
     await fs.mkdir(planDir, { recursive: true });
+    await dlog("plan.start", { task: id, mode: "main-plan" });
     await askPlanner(await planPrompt(taskText, id, planDir));
+    if (opts.debug) {
+      const changed = await L.gitChangedFiles(rootDir);
+      const violations = changed.filter((f) => !f.startsWith(".agents/.plans/"));
+      await dlog("plan.boundary", { ok: violations.length === 0, changed, violations });
+    }
     await writePlansGitignore();
     await report(`规划完成，写入 .agents/.plans/${id}.md 与 ${id}.json`);
     try {
       await L.gitCommitPaths(rootDir, `auto(${id}): plan`, [".agents/.plans"]);
     } catch {}
+    await dlog("plan.committed", { commit: await L.gitHead(rootDir).catch(() => "") });
 
     let plan = await readPlan(id);
+    await dlog("plan.done", { units: plan.units.map((u) => ({ id: u.id, type: u.type || "impl", files: u.files || [], deps: u.deps || [] })) });
     let missing = await missingUnitFiles(plan);
     if (missing.length) {
       await askPlanner([
@@ -524,6 +623,7 @@ export function createOrchestrator(ctx, opts) {
     }
 
     const lines = [...st.entries()].map(([uid, s]) => `${uid}: ${s.status}${s.error ? ` (${s.error})` : ""}`);
+    await dlog("task.end", { task: id, done: done(), total: plan.units.length, failed: failed(), lines });
     await report(`任务 ${id} 结束\n${lines.join("\n")}`);
     // Final title must be written after the last report(), which mirrors
     // progress onto the title as `auto ⏳ ...`.
@@ -531,6 +631,15 @@ export function createOrchestrator(ctx, opts) {
     await ctx.session
       .update({ sessionID, title: titleWith(mark, `${done()}/${plan.units.length}`) })
       .catch(() => {});
+    if (opts.debug) {
+      // Persist the debug log into git history (plans dir is gitignored, so force-add).
+      try {
+        const dest = path.join(rootDir, ".agents", ".plans", `${id}.debug.jsonl`);
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.copyFile(debugPath, dest);
+        await L.gitCommitPaths(rootDir, `auto(${id}): debug log`, [`.agents/.plans/${id}.debug.jsonl`], true);
+      } catch {}
+    }
     return lines.join("\n");
   }
 
