@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import * as L from "./lib.js";
 
@@ -27,6 +28,55 @@ export function createOrchestrator(ctx, opts) {
     if (m) await ctx.session.switchModel({ sessionID: s.id, model: m });
     if (directory) await ctx.session.move({ sessionID: s.id, directory });
     return s;
+  }
+
+  // Managed worktrees first; plain git worktree fallback when ctx.worktree
+  // cannot serve the location yet (e.g. repo was git-init'ed in this same run
+  // and the saved project inventory has no source directory).
+  function fallbackWtDir(name) {
+    return path.join(os.tmpdir(), "opencode-auto-worktrees", path.basename(rootDir) || "project", name);
+  }
+
+  async function createWorktree(name, branch) {
+    let ctxError = "";
+    if (projectID) {
+      for (const input of [
+        { projectID, name, ...(branch ? { branch } : {}) },
+        { projectID, name },
+      ]) {
+        try {
+          const wt = await ctx.worktree.create(input);
+          if (wt?.directory) return { directory: wt.directory, managed: true };
+        } catch (e) {
+          ctxError = e?._tag || e?.message || String(e);
+        }
+      }
+    } else {
+      ctxError = "no projectID for this location";
+    }
+    const dir = fallbackWtDir(name);
+    await fs.mkdir(path.dirname(dir), { recursive: true });
+    await L.gitWorktreeRemove(rootDir, dir);
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    try {
+      await L.gitWorktreeAdd(rootDir, dir);
+    } catch (e) {
+      throw new Error(`ctx.worktree failed (${ctxError}); git worktree fallback failed: ${e?.message || e}`);
+    }
+    await report(`托管 worktree 不可用（${ctxError}），已回退到普通 git worktree：${dir}`);
+    return { directory: dir, managed: false };
+  }
+
+  async function removeWorktree(wt) {
+    if (!wt?.directory) return;
+    if (wt.managed && projectID) {
+      try {
+        await ctx.worktree.remove({ projectID, directory: wt.directory, force: false });
+        return;
+      } catch {}
+    }
+    await L.gitWorktreeRemove(rootDir, wt.directory);
+    await fs.rm(wt.directory, { recursive: true, force: true }).catch(() => {});
   }
 
   async function ask(session, text, timeoutMs) {
@@ -166,20 +216,15 @@ export function createOrchestrator(ctx, opts) {
       return;
     }
     try {
-      wt = await ctx.worktree.create({
-        projectID,
-        name: `auto-${ctxState.taskID}-${unit.id}`,
-        branch: `auto/${ctxState.taskID}/${unit.id}`,
-      });
-    } catch (e1) {
-      try {
-        wt = await ctx.worktree.create({ projectID, name: `auto-${ctxState.taskID}-${unit.id}` });
-      } catch (e2) {
-        st.status = "failed";
-        st.error = `worktree create failed: ${e2?.message || e2}`;
-        await report(`${unit.id} 创建 worktree 失败: ${st.error}`);
-        return;
-      }
+      wt = await createWorktree(
+        `auto-${ctxState.taskID}-${unit.id}`,
+        `auto/${ctxState.taskID}/${unit.id}`,
+      );
+    } catch (e) {
+      st.status = "failed";
+      st.error = `worktree create failed: ${e?.message || e}`;
+      await report(`${unit.id} 创建 worktree 失败: ${st.error}`);
+      return;
     }
     st.worktree = wt.directory;
     st.branch = `auto/${ctxState.taskID}/${unit.id}`;
@@ -274,9 +319,7 @@ export function createOrchestrator(ctx, opts) {
           await L.gitCommitStaged(rootDir, `auto(${ctxState.taskID}): merge ${unit.id}`);
           st.status = "done";
           st.commit = await L.gitHead(rootDir).catch(() => "");
-          try {
-            await ctx.worktree.remove({ projectID, directory: wt.directory, force: false });
-          } catch {}
+          await removeWorktree(wt).catch(() => {});
           await report(`${unit.id} 完成并合并 (第 ${round} 轮验收)`);
           return;
         } catch (e) {
@@ -365,10 +408,7 @@ export function createOrchestrator(ctx, opts) {
       throw new Error(`工作区不干净：${rootDir}\n请先提交或暂存现有改动，避免合并时误伤。`);
     }
 
-    const plannerWt = await ctx.worktree.create({
-      projectID,
-      name: `auto-${id}-plan`,
-    });
+    const plannerWt = await createWorktree(`auto-${id}-plan`);
     const planDir = path.join(plannerWt.directory, ".agents", ".plans");
     await fs.mkdir(planDir, { recursive: true });
     const planner = await spawn("planner", opts.models?.planner, `plan:${id}`, plannerWt.directory);
@@ -425,9 +465,7 @@ export function createOrchestrator(ctx, opts) {
       .update({ sessionID, title: `auto ${mark} ${done()}/${plan.units.length}` })
       .catch(() => {});
     if (!failed() && !ctxState.abort.reason) {
-      try {
-        await ctx.worktree.remove({ projectID, directory: plannerWt.directory, force: false });
-      } catch {}
+      await removeWorktree(plannerWt).catch(() => {});
     }
     await report(`任务 ${id} 结束\n${lines.join("\n")}`);
     return lines.join("\n");

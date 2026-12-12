@@ -168,7 +168,7 @@ flowchart TD
 
 每个普通单元（`type` 不是 `verify`）：
 
-1. 创建 worktree `auto-<taskID>-<unitID>`，从当前主分支状态检出。
+1. 创建 worktree `auto-<taskID>-<unitID>`，从当前主分支状态检出。优先用托管 `ctx.worktree`；若它不可用（如本轮刚 `git init`、location 清单里还没有 source directory，报 `Worktree.SourceDirectoryNotFoundError`），回退到普通 `git worktree add --detach`（位于系统临时目录 `opencode-auto-worktrees/<repo目录名>/<name>`），后续提交/合并/删除走同一套 git 操作。
 2. 分别创建 `exec:U*` 和 `verify:U*` 两个子会话，并 `move` 到该 worktree。
 3. 第 1 轮：executor 读取自己的单元规格文件，实现并自测。
 4. 每轮执行后：verifier 在**同一 worktree** 内独立读代码、`git diff`、跑测试证据，输出判定。

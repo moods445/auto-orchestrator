@@ -1,6 +1,7 @@
 import { execFile, exec } from "node:child_process";
 import { promisify } from "node:util";
 import fsSync from "node:fs";
+import path from "node:path";
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -214,6 +215,23 @@ export async function gitMergeSquash(root, ref) {
 
 export async function gitResetHard(dir) {
   return run("git", ["reset", "--hard", "HEAD"], dir);
+}
+
+// Plain git worktree fallback for when ctx.worktree cannot create one (for
+// example right after git init in this same run, before location reloaded).
+export async function gitWorktreeAdd(repoDir, wtDir) {
+  fsSync.mkdirSync(path.dirname(wtDir), { recursive: true });
+  await run("git", ["worktree", "add", "--detach", wtDir, "HEAD"], repoDir);
+  return wtDir;
+}
+
+export async function gitWorktreeRemove(repoDir, wtDir) {
+  try {
+    await run("git", ["worktree", "remove", "--force", wtDir], repoDir);
+  } catch {}
+  try {
+    await run("git", ["worktree", "prune"], repoDir);
+  } catch {}
 }
 
 export function unwrap(result) {
