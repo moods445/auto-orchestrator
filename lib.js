@@ -127,6 +127,19 @@ export async function gitIsClean(dir) {
   }
 }
 
+export async function gitInit(dir) {
+  return run("git", ["init", "-q"], dir);
+}
+
+export async function gitHasHead(dir) {
+  try {
+    await run("git", ["rev-parse", "--verify", "-q", "HEAD"], dir);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const IDENT = [
   "-c", "user.name=OpenCode Auto",
   "-c", "user.email=auto@opencode.local",
@@ -147,6 +160,10 @@ export async function gitCommit(dir, message, allowEmpty = true, paths = null) {
   const args = [...IDENT, "commit", "-m", message];
   if (allowEmpty) args.push("--allow-empty");
   return run("git", args, dir);
+}
+
+export async function gitCommitEmpty(dir, message) {
+  return run("git", [...IDENT, "commit", "--allow-empty", "-qm", message], dir);
 }
 
 export async function gitCommitStaged(dir, message) {

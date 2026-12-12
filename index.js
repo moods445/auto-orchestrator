@@ -24,6 +24,7 @@ const DEFAULTS = {
   merge: "squash",
   onConflict: "stop",
   sessionTimeoutMs: 15 * 60 * 1000,
+  askTimeoutMs: 5 * 60 * 1000,
   integrationCommand: "",
   debug: false,
   models: {},

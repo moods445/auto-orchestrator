@@ -123,8 +123,12 @@ flowchart TD
 
 ### 5.1 前置检查
 
-1. `git rev-parse --is-inside-work-tree` 必须为 true，否则直接报错，不降级。
-2. `git status --porcelain` 必须为空（忽略文件不算脏），否则拒绝启动，避免合并误伤。
+1. 若当前目录不是 git 仓库，自动执行 `git init`（`requireGit=false` 时改为直接报错）；随后检查是否有初始提交（`HEAD`）。
+2. 若没有初始提交，用一个短生命周期 planner 子会话通过 `question` 工具询问用户是否创建空 commit（选项默认同意）：
+   - 同意 → 自动创建 `auto: initial commit` 并继续；
+   - 拒绝 / 超时（`askTimeoutMs`）/ 子代理未确认 → 停止，标题显示 `auto ❌`，收件箱给出手动命令；
+   - 表单中的跟踪文件不会被空 commit 带入，下一步的干净检查仍会拦截。
+3. `git status --porcelain` 必须为空（忽略文件不算脏），否则拒绝启动，避免合并误伤。
 
 ### 5.2 规划阶段
 
@@ -272,10 +276,11 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 |---|---|---|---|
 | `maxConcurrent` | number | `6` | 每批并行单元上限 |
 | `maxVerifyRounds` | number | `3` | 单单元最多执行/验收轮次 |
-| `requireGit` | boolean | `true` | 保留字段；当前始终要求 git 仓库 |
+| `requireGit` | boolean | `true` | `true` 时非仓库自动 `git init` 并询问空 commit；`false` 时直接报错 |
 | `merge` | string | `"squash"` | 保留字段；当前固定 squash |
 | `onConflict` | string | `"stop"` | 保留字段；当前固定停止并保留现场 |
 | `sessionTimeoutMs` | number | `900000` | 单次 `ask` 的等待上限（含规划） |
+| `askTimeoutMs` | number | `300000` | 等待用户确认创建空 commit 的上限 |
 | `integrationCommand` | string | `""` | 每单元合并后执行的检查命令；失败回滚该单元 |
 | `debug` | boolean | `false` | 写 `/tmp/auto-orch.log` 调试日志 |
 | `models.planner` | string | 未设置 | `provider/model`；未设置时用 agent/父会话模型 |
@@ -286,7 +291,7 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 
 - 仓库不内置任何模型 ID。模型属于本地配置：可写在 `opencode.json` 的 `options.models`，或插件目录的 `models.local.json`（已 gitignore）。
 - 优先级：`options.models` > `models.local.json` > 子会话继承。`models` 采用浅合并，只覆盖传入的键。
-- `requireGit` / `merge` / `onConflict` 是早期设计保留字段，当前行为固定；为兼容旧配置而保留。
+- `merge` / `onConflict` 是保留字段，当前行为固定；为兼容旧配置而保留。
 - 调试也可通过服务进程环境变量 `OPENCODE_AUTO_DEBUG=1` 打开。
 
 ## 8. 会话与模型
@@ -328,7 +333,7 @@ ctx.session.synthetic({ sessionID, text: "[auto] ...", resume: false })
 
 | 场景 | 行为 |
 |---|---|
-| 非 git 仓库 | 直接报错，不创建任何 worktree |
+| 非 git 仓库 | 自动 `git init`；无初始提交时用 question 询问是否创建空 commit（同意则继续，拒绝/超时则停止） |
 | 工作区脏（含未跟踪） | 直接报错，不启动 |
 | `plan.json` 缺失/非法 | 任务失败并报错 |
 | 计划缺少单元规格 | 自动补写一次；仍缺则失败 |
@@ -361,7 +366,8 @@ ctx.session.synthetic({ sessionID, text: "[auto] ...", resume: false })
 - 计划只做结构校验；单元拆分质量、验收标准是否合理仍取决于 planner/verifier。
 - 不提供每单元独立权限沙箱；子会话继承主会话权限。
 - `unit.files` 是合并白名单：planner 漏写文件会导致该文件不进入提交（验收阶段通常会暴露）。
-- 非 git 仓库不支持；需要先 `git init`。
+- 非 git 仓库会自动 `git init` 并询问空 commit；若目录里已有未跟踪文件，空 commit 不会带入它们，随后会被干净检查拦下，需先处理这些文件。
+- 空 commit 确认走子代理的 `question` 工具，答案只能在 TUI 里点选，没有公开的无头应答 API；无头测试只能验证到「已提问、等待中」以及拒绝/超时分支，同意分支下游（空 commit + 完整流水线）已分别验证。
 
 ## 13. 验证方法（冒烟）
 

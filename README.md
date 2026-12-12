@@ -14,8 +14,8 @@ OpenCode V2 插件：把「规划 → 并行执行 → 独立验收 → 合并�
 
 要求：
 
-- 当前目录（插件的 `ctx.location.directory`）是 git 仓库；
 - 工作区干净（包括没有未跟踪文件），否则直接报错，不做降级。
+- 当前目录不是 git 仓库时自动 `git init`，并询问是否创建空 commit（作为初始基线）；拒绝则停止。
 
 任务结束后，各单元状态与失败原因会写入会话收件箱；会话标题会变成 `auto ✅ n/m` 或 `auto ❌ n/m`。
 
@@ -47,10 +47,11 @@ OpenCode V2 插件：把「规划 → 并行执行 → 独立验收 → 合并�
 | `maxConcurrent` | `6` | 同时运行的单元数上限 |
 | `maxVerifyRounds` | `3` | 单单元最多验收轮次 |
 | `sessionTimeoutMs` | `900000` | 子会话单轮超时 |
+| `askTimeoutMs` | `300000` | 等待用户确认创建空 commit 的上限 |
 | `integrationCommand` | `""` | 每单元合并后执行的集成检查命令；失败则该单元判失败并保留 worktree |
 | `debug` | `false` | 写 `/tmp/auto-orch.log` 调试日志（也支持服务进程环境变量 `OPENCODE_AUTO_DEBUG=1`） |
 | `models.planner` / `.executor` / `.verifier` | 未设置 | `provider/model`；可写在 `opencode.json` 或本地 `models.local.json`（已 gitignore） |
-| `requireGit` / `merge` / `onConflict` | `true` / `squash` / `stop` | 当前固定行为，保留字段向后兼容 |
+| `requireGit` / `merge` / `onConflict` | `true` / `squash` / `stop` | `requireGit` 控制非仓库时自动 init 还是报错；其余为保留字段 |
 
 ## 行为说明
 

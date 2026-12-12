@@ -29,12 +29,12 @@ export function createOrchestrator(ctx, opts) {
     return s;
   }
 
-  async function ask(session, text) {
+  async function ask(session, text, timeoutMs) {
     L.trace(`ask start ${session.id}`);
     const inbox = L.unwrap(await ctx.session.prompt({ sessionID: session.id, text }));
     const mark = inbox?.time?.created;
     L.trace(`ask prompted ${session.id} mark=${mark}`);
-    await L.waitForIdle(ctx, session.id, timeout, mark);
+    await L.waitForIdle(ctx, session.id, timeoutMs ?? timeout, mark);
     L.trace(`ask idle ${session.id}`);
     const result = await ctx.session.context({ sessionID: session.id }).catch(() => []);
     const msgs = L.unwrap(result) || [];
@@ -304,13 +304,62 @@ export function createOrchestrator(ctx, opts) {
     await report(`${unit.id} ${opts.maxVerifyRounds} 轮后仍未完成，已保留 worktree: ${wt.directory}\n${gaps}`);
   }
 
+  // A fresh repo needs an initial commit before any worktree can be created.
+  // Ask through a short-lived planner session's question tool (the plugin ctx
+  // has no form API in this runtime). Throws with guidance on no/timeout.
+  async function askEmptyCommit() {
+    const waitMs = opts.askTimeoutMs ?? 5 * 60 * 1000;
+    await ctx.session.update({ sessionID: rootSessionID, title: "auto ⏳ 等待确认是否创建空 commit" }).catch(() => {});
+    await report("等待用户确认是否创建空 commit");
+    const asker = await spawn("planner", opts.models?.planner, "ask:empty-commit", rootDir);
+    let text = "";
+    try {
+      text = await ask(
+        asker,
+        [
+          "你是确认助手，只做这一件事，不要修改任何文件，不要执行任何 git 或 shell 命令。",
+          "必须使用 question 工具向用户提问，问题只有一个：「已 git init。自动流程需要一个初始提交作为 worktree 基线，是否创建空 commit 并继续？」",
+          "选项：创建空 commit（推荐）；不创建，停止任务。",
+          "在得到用户回答之前不要输出最终结论。",
+          "得到回答后，只回复一行：EMPTY_COMMIT: yes（同意）或 EMPTY_COMMIT: no（不同意）。",
+        ].join("\n"),
+        waitMs,
+      );
+    } catch (e) {
+      throw new Error(
+        `等待用户确认创建空 commit 超时（${Math.round(waitMs / 1000)}s）或确认失败：${e?.message || e}。` +
+          `需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。`,
+      );
+    }
+    const m = String(text || "").match(/EMPTY_COMMIT:\s*(yes|no)\b/i);
+    if (!m) {
+      throw new Error(
+        `无法确认用户是否同意创建空 commit（子代理回复：${String(text || "").slice(0, 200)}）。` +
+          `需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。`,
+      );
+    }
+    if (m[1].toLowerCase() === "yes") return true;
+    throw new Error(
+      "用户选择不创建空 commit，已停止。需要继续时请手动创建：git commit --allow-empty -m init 后重新运行 /auto。",
+    );
+  }
+
   return async function run(sessionID, taskText) {
     rootSessionID = sessionID;
     const id = L.taskID(taskText);
     await report(`开始任务 ${id}`);
 
     if (!(await L.gitIsRepo(rootDir))) {
-      throw new Error(`当前目录不是 git 仓库：${rootDir}\n请先 git init 后再运行 /auto（requireGit=true）。`);
+      if (opts.requireGit === false) {
+        throw new Error(`当前目录不是 git 仓库：${rootDir}\n请先 git init 并创建初始提交后再运行 /auto（requireGit=false）。`);
+      }
+      await report(`当前目录不是 git 仓库，已自动执行 git init：${rootDir}`);
+      await L.gitInit(rootDir);
+    }
+    if (!(await L.gitHasHead(rootDir))) {
+      await askEmptyCommit();
+      await L.gitCommitEmpty(rootDir, "auto: initial commit");
+      await report("已创建空 commit 作为初始基线");
     }
     if (!(await L.gitIsClean(rootDir))) {
       throw new Error(`工作区不干净：${rootDir}\n请先提交或暂存现有改动，避免合并时误伤。`);
