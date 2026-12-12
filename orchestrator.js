@@ -162,6 +162,7 @@ export function createOrchestrator(ctx, opts) {
       "你是规划阶段的主代理（plan），当前就是用户正在交互的会话本身。",
       `任务ID：${id}（必须使用这个 ID 作为文件名）。`,
       `你只能写入 \`.agents/.plans/\` 下的计划文件，不得创建或修改任何其他文件。`,
+      "首先判断本任务是否为**程序类任务**（交付物是可执行程序、软件模块、脚本，或其配套配置/数据文件）。若不是，立即只回复 `NOT_PROGRAM`，不要写入任何文件。",
       "",
       "硬约束：",
       "- 只描述要达成什么、范围、依赖、怎么算完成；禁止贴代码、函数签名、行号、具体改法、grep 命令。",
@@ -169,7 +170,7 @@ export function createOrchestrator(ctx, opts) {
       "- `deps` 只能填单元 ID 本身（如 `\"U1\"`），不要带冒号或说明文字；依赖原因写到 `contract` 字段。",
       "- 最大化并行；只有真实产物依赖或同文件冲突才声明依赖；依赖必须拓扑排序。",
       "- 优先「先立桩、后实现」：共享 import/注册/清单等热区由桩单元预先写好；空函数占位即可，不要求正式接口。",
-      "- 桩单元必须是**空骨架**，形态按产物类型定：代码类（不限语言）只写空函数/空类/空模块（如 `pass`、`return None`、`{}` 等该语言惯用占位）；配置/数据类只写键与空值结构；文案/文档类只写标题、章节与空段落。骨架不得包含最终内容或业务逻辑。桩的验收标准必须包含一条负向标准，如「骨架中不出现 <最终内容/最终行为特征>」——只写结构性标准（存在/可打开/可调用）是不合格的。",
+      "- 桩单元必须是**空骨架**（本插件只适用于程序类任务）：按目标语言写空函数/空类/空模块（如 `pass`、`return None`、`{}` 等惯用占位），配套配置文件只写键与空值结构；不得包含业务逻辑、不得返回/产生最终业务结果。桩的验收标准必须包含一条负向标准，如「调用返回 None/空值，未实现最终行为」——只写结构性标准（存在/可导入/可调用）是不合格的。",
       "- 桩单元要写明契约（名称/职责/数据形状），后续实现单元依赖桩单元但彼此可并行。",
       "",
       "必须只写入以下文件（绝对路径）：",
@@ -196,7 +197,7 @@ export function createOrchestrator(ctx, opts) {
       "",
       HOT_ZONE_RULE,
       isStub
-        ? "【桩单元硬约束】本单元只创建空骨架：按产物类型写结构占位（代码=空函数/空类，配置=键与空值，文案=标题章节空段落等，形态以规格契约为准），禁止写入最终内容或实现业务逻辑，后续 impl 单元会补全。越界实现会被 verifier 判 IMPL_GAP 打回。"
+        ? "【桩单元硬约束】本单元只创建空骨架：按目标语言写空函数/空类/空模块（`pass`、`return None`、`{}` 等惯用占位），配套配置文件只写键与空值。禁止实现任何业务逻辑，禁止返回最终业务结果，后续 impl 单元会补全。越界实现会被 verifier 判 IMPL_GAP 打回。"
         : "",
       "只读取自己的单元文件，不要读其他单元文件。完成后运行相关自测。",
       "如果工具失败或无法完成，如实说明，不要假装完成。最终是否完成由独立 verifier 判定。",
@@ -213,7 +214,7 @@ export function createOrchestrator(ctx, opts) {
       "",
       "独立读取实际代码、git diff 和测试证据，逐条核对验收标准；同时检查是否改动了单元范围外的文件或共享热区。",
       isStub
-        ? "【桩单元负向核查】桩只能是结构占位（空函数/空类、空字段、空章节等），不得包含最终内容或业务逻辑。若已写入最终内容或实现最终行为，即使结果正确也必须判 VERDICT: INCOMPLETE + GAP_TYPE: IMPL_GAP，缺口写明越界位置。"
+        ? "【桩单元负向核查】桩只能是空骨架（空函数/空类/空模块、空配置值）。若已包含业务逻辑或已返回最终业务结果，即使结果正确也必须判 VERDICT: INCOMPLETE + GAP_TYPE: IMPL_GAP，缺口写明越界位置。"
         : "",
       "不要修改任何文件，不要采信执行方自述。",
       attempt > 1 ? `这是第 ${attempt} 轮复核。` : "",
@@ -461,6 +462,17 @@ export function createOrchestrator(ctx, opts) {
     const id = L.taskID(taskText);
     await report(`开始任务 ${id}`);
 
+    // Scope gate (fast path): obvious non-program tasks with no program signal
+    // stop before any git side effects. The planner makes the final call.
+    const NON_PROGRAM_HINTS = /(使用说明|说明书|旅行计划|作文|小说|散文|演讲稿|发言稿|日记|翻译|写一篇|写一封|故事|诗歌|简历|自传|读后感|观后感)/;
+    const PROGRAM_HINTS = /(rust|cargo|python|javascript|typescript|node|java\b|golang|\bgo\b|c\+\+|c#|\.py\b|\.rs\b|\.js\b|\.ts\b|脚本|程序|应用|app\b|cli|命令行|函数|模块|代码|编程|软件|框架|库\b|library|api|接口|服务|game|游戏)/i;
+    if (NON_PROGRAM_HINTS.test(taskText) && !PROGRAM_HINTS.test(taskText)) {
+      throw new Error(
+        `非程序任务已排除：本插件仅适用于程序类任务（可执行程序、软件模块、脚本及其配套配置与数据文件）。` +
+          `请改用普通会话处理该任务，或改述为程序任务后重试。任务：${taskText}`,
+      );
+    }
+
     if (!(await L.gitIsRepo(rootDir))) {
       if (opts.requireGit === false) {
         throw new Error(`当前目录不是 git 仓库：${rootDir}\n请先 git init 并创建初始提交后再运行 /auto（requireGit=false）。`);
@@ -479,7 +491,13 @@ export function createOrchestrator(ctx, opts) {
 
     const planDir = path.join(rootDir, ".agents", ".plans");
     await fs.mkdir(planDir, { recursive: true });
-    await askPlanner(await planPrompt(taskText, id, planDir));
+    const planText = await askPlanner(await planPrompt(taskText, id, planDir));
+    if (/^\s*NOT_PROGRAM\b/.test(String(planText || ""))) {
+      throw new Error(
+        `非程序任务已排除：本插件仅适用于程序类任务（可执行程序、软件模块、脚本及其配套配置与数据文件）。` +
+          `请改用普通会话处理该任务，或改述为程序任务后重试。任务：${taskText}`,
+      );
+    }
     await writePlansGitignore();
     await report(`规划完成，写入 .agents/.plans/${id}.md 与 ${id}.json`);
     try {
