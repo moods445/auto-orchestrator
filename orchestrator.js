@@ -1,0 +1,386 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import * as L from "./lib.js";
+
+const HOT_ZONE_RULE =
+  "不要修改共享热区（import 区、模块/路由注册、清单文件、文件末尾插入点）；这些已由桩单元预先写好。只改你单元文件里列出的文件与函数体。";
+
+export function createOrchestrator(ctx, opts) {
+  let rootSessionID;
+  const rootDir = ctx.location.directory;
+  const projectID = ctx.location.project?.id;
+  const timeout = opts.sessionTimeoutMs ?? 15 * 60 * 1000;
+  L.setDebug(opts.debug === true);
+
+  const report = async (text) => {
+    if (!rootSessionID) return;
+    try {
+      // Never wake the user's session: a resuming synthetic message would start
+      // a real agent turn that duplicates (and can mutate) the orchestrated work.
+      await ctx.session.synthetic({ sessionID: rootSessionID, text: `[auto] ${text}`, resume: false });
+    } catch {}
+  };
+
+  async function spawn(agent, modelRef, title, directory) {
+    const s = await ctx.session.create({ title, parentID: rootSessionID, agent });
+    const m = L.parseModel(modelRef || opts.models?.[agent]);
+    if (m) await ctx.session.switchModel({ sessionID: s.id, model: m });
+    if (directory) await ctx.session.move({ sessionID: s.id, directory });
+    return s;
+  }
+
+  async function ask(session, text) {
+    L.trace(`ask start ${session.id}`);
+    const inbox = L.unwrap(await ctx.session.prompt({ sessionID: session.id, text }));
+    const mark = inbox?.time?.created;
+    L.trace(`ask prompted ${session.id} mark=${mark}`);
+    await L.waitForIdle(ctx, session.id, timeout, mark);
+    L.trace(`ask idle ${session.id}`);
+    const result = await ctx.session.context({ sessionID: session.id }).catch(() => []);
+    const msgs = L.unwrap(result) || [];
+    L.trace(`context ${session.id} shape=${Array.isArray(msgs) ? `array:${msgs.length}` : JSON.stringify(Object.keys(msgs)).slice(0, 200)}`);
+    const out = L.lastAssistantText(msgs, mark);
+    L.trace(`ask done ${session.id} textlen=${out.length}`);
+    return out;
+  }
+
+  async function planPrompt(taskText, id, dir) {
+    return [
+      "你是规划阶段的子 agent。为下面任务产出【任务计划】，不是编码计划。",
+      `任务ID：${id}（必须使用这个 ID 作为文件名）。`,
+      `你当前的工作目录只用于写计划文件，不得在其中创建或修改任何其他文件。`,
+      "",
+      "硬约束：",
+      "- 只描述要达成什么、范围、依赖、怎么算完成；禁止贴代码、函数签名、行号、具体改法、grep 命令。",
+      "- 拆成最小可执行单元：每项含 ID/目标/改动范围/验收标准(行为结果)/依赖。",
+      "- 最大化并行；只有真实产物依赖或同文件冲突才声明依赖；依赖必须拓扑排序。",
+      "- 优先「先立桩、后实现」：共享 import/注册/清单等热区由桩单元预先写好；空函数占位即可，不要求正式接口。",
+      "- 桩单元要写明契约（名称/职责/数据形状），后续实现单元依赖桩单元但彼此可并行。",
+      "",
+      "必须只写入以下文件（绝对路径）：",
+      `- \`${dir}/${id}.md\`：索引（任务目标、单元清单、拓扑顺序、非目标）。`,
+      `- \`${dir}/${id}.json\`：机器可读计划，格式为 {"taskID":"${id}","goal":"...","units":[{"id":"U1","type":"stub|impl","goal":"...","files":["..."],"acceptance":["..."],"deps":[],"contract":"..."}]}。`,
+      `- \`${dir}/${id}-<单元ID>.md\`：每个单元一个独立规格文件（例如 \`${id}-U1.md\`），内容含该单元的目标、改动范围、契约、验收标准、依赖。units 里每个单元都必须有对应的文件。`,
+      `- \`${dir}/.gitignore\`：注释说明目录用途，随后两行 \`*\` 和 \`!.gitignore\`。`,
+      "",
+      "不要创建任何实现文件（.py/.js 等），不要修改仓库里任何已存在的文件。",
+      "如果需求有歧义需要问用户，使用 question 工具。",
+      "",
+      `任务：${taskText}`,
+    ].join("\n");
+  }
+
+  async function executorPrompt(unit, taskText, planPath, attempt, gaps) {
+    return [
+      "你是执行子 agent，只完成分配给你的一个最小可执行单元。",
+      `任务ID：${unit._taskID}；单元：${unit.id}（${unit.type || "impl"}）。`,
+      `单元规格文件：${unit._file}`,
+      `原始任务：${taskText}`,
+      `依赖单元：${(unit.deps || []).join(", ") || "无"}`,
+      "",
+      HOT_ZONE_RULE,
+      "只读取自己的单元文件，不要读其他单元文件。完成后运行相关自测。",
+      "如果工具失败或无法完成，如实说明，不要假装完成。最终是否完成由独立 verifier 判定。",
+      attempt > 1 ? `\n这是第 ${attempt} 轮。verifier 指出的缺口：\n${gaps || ""}` : "",
+    ].filter(Boolean).join("\n");
+  }
+
+  async function verifierPrompt(unit, executorSummary, attempt) {
+    return [
+      "你是独立验收 agent，只核对一个最小可执行单元是否真的完成。",
+      `单元规格文件：${unit._file}`,
+      `执行方自述：\n${executorSummary || "(empty)"}`,
+      "",
+      "独立读取实际代码、git diff 和测试证据，逐条核对验收标准；同时检查是否改动了单元范围外的文件或共享热区。",
+      "不要修改任何文件，不要采信执行方自述。",
+      attempt > 1 ? `这是第 ${attempt} 轮复核。` : "",
+      "最终回复必须严格包含：",
+      "`VERDICT: DONE` 或 `VERDICT: INCOMPLETE`",
+      "若 INCOMPLETE，下一行写 `GAP_TYPE: PLAN_GAP` 或 `GAP_TYPE: IMPL_GAP`，再用列表写具体缺口。",
+      "PLAN_GAP 表示计划本身有问题（目标不清、依赖错误、验收标准不可达）；IMPL_GAP 表示计划没问题但实现没做到。",
+    ].filter(Boolean).join("\n");
+  }
+
+  async function readPlan(id) {
+    const p = path.join(rootDir, ".agents", ".plans", `${id}.json`);
+    const raw = await fs.readFile(p, "utf8");
+    const plan = L.validatePlan(JSON.parse(raw));
+    for (const u of plan.units) {
+      u._taskID = id;
+      u._file = path.join(rootDir, ".agents", ".plans", `${id}-${u.id}.md`);
+    }
+    return plan;
+  }
+
+  // The planner runs in its own worktree; only plan artifacts may reach the repo.
+  async function syncPlans(planDir) {
+    const from = path.join(planDir, ".agents", ".plans");
+    const to = path.join(rootDir, ".agents", ".plans");
+    await fs.mkdir(to, { recursive: true });
+    const entries = await fs.readdir(from).catch(() => []);
+    for (const name of entries) {
+      if (name === ".gitignore") continue;
+      await fs.cp(path.join(from, name), path.join(to, name), { recursive: true, force: true });
+    }
+    // Always own this file: a malformed planner .gitignore would leak plan files
+    // into commits and break the clean-tree check before merging.
+    await fs.writeFile(
+      path.join(to, ".gitignore"),
+      "# 本目录存放 OpenCode 工作流生成的任务计划，非源码\n*\n!.gitignore\n",
+    );
+  }
+
+  async function missingUnitFiles(plan) {
+    const missing = [];
+    for (const u of plan.units) {
+      const ok = await fs.access(u._file).then(() => true, () => false);
+      if (!ok) missing.push(u.id);
+    }
+    return missing;
+  }
+
+  async function runUnit(unit, ctxState, planner) {
+    const st = ctxState.get(unit.id);
+    let wt;
+    let executor;
+    let verifier;
+    if (ctxState.abort.reason) {
+      st.status = "failed";
+      st.error = `skipped: ${ctxState.abort.reason}`;
+      return;
+    }
+    // A "verify" unit checks the merged repo; no worktree, no executor, no merge.
+    if (String(unit.type || "").toLowerCase() === "verify") {
+      const check = await spawn("verifier", opts.models?.verifier, `verify:${unit.id}`, rootDir);
+      const verdictText = await ask(check, await verifierPrompt(unit, "(verify unit: no executor)", 1));
+      const v = L.parseVerdict(verdictText);
+      if (v.verdict === "DONE") {
+        st.status = "done";
+        st.commit = await L.gitHead(rootDir).catch(() => "");
+        await report(`${unit.id} 校验单元通过`);
+      } else {
+        st.status = "failed";
+        st.error = `verify unit: ${v.verdict === "INCOMPLETE" ? v.raw.slice(0, 300) : "no verdict"}`;
+        await report(`${unit.id} 校验单元未通过\n${st.error}`);
+      }
+      return;
+    }
+    try {
+      wt = await ctx.worktree.create({
+        projectID,
+        name: `auto-${ctxState.taskID}-${unit.id}`,
+        branch: `auto/${ctxState.taskID}/${unit.id}`,
+      });
+    } catch (e1) {
+      try {
+        wt = await ctx.worktree.create({ projectID, name: `auto-${ctxState.taskID}-${unit.id}` });
+      } catch (e2) {
+        st.status = "failed";
+        st.error = `worktree create failed: ${e2?.message || e2}`;
+        await report(`${unit.id} 创建 worktree 失败: ${st.error}`);
+        return;
+      }
+    }
+    st.worktree = wt.directory;
+    st.branch = `auto/${ctxState.taskID}/${unit.id}`;
+    await report(`${unit.id} 开始执行（worktree: ${wt.directory}）`);
+
+    executor = await spawn("executor", opts.models?.executor, `exec:${unit.id}`, wt.directory);
+    verifier = await spawn("verifier", opts.models?.verifier, `verify:${unit.id}`, wt.directory);
+
+    let summary = "";
+    let gaps = "";
+    let gapType = "IMPL_GAP";
+
+    for (let round = 1; round <= opts.maxVerifyRounds; round++) {
+      st.rounds = round;
+      let current = unit;
+      if (round === 1) {
+        summary = await ask(executor, await executorPrompt(unit, ctxState.taskText, unit._file, 1, ""));
+      } else if (gapType === "PLAN_GAP") {
+        await ask(planner, [
+          `单元 ${unit.id} 的验收判定为 PLAN_GAP，请只更新该单元的计划文件与 plan.json 中对应条目。`,
+          `缺口：\n${gaps}`,
+          `任务ID：${ctxState.taskID}。不要改动其他单元。`,
+        ].join("\n"));
+        try {
+          await syncPlans(ctxState.planWtDir);
+          const fresh = await readPlan(ctxState.taskID);
+          const next = fresh.units.find((u) => u.id === unit.id);
+          if (next) {
+            Object.assign(unit, next);
+            current = unit;
+          }
+          if (!(await fs.access(current._file).then(() => true, () => false))) {
+            throw new Error(`re-plan did not write unit spec: ${current._file}`);
+          }
+        } catch (e) {
+          st.status = "failed";
+          st.error = `re-plan failed: ${e?.message || e}`;
+          await report(`${unit.id} 重新规划失败，已保留 worktree: ${wt.directory}`);
+          return;
+        }
+        summary = await ask(executor, await executorPrompt(current, ctxState.taskText, current._file, round, gaps));
+      } else {
+        summary = await ask(executor, `verifier 判定未通过，请继续修复。缺口：\n${gaps}\n\n${HOT_ZONE_RULE}`);
+      }
+
+      const verdictText = await ask(verifier, await verifierPrompt(current, summary, round));
+      const v = L.parseVerdict(verdictText);
+      if (v.verdict === "DONE") {
+        try {
+          const declared = (unit.files || [])
+            .map((f) => {
+              if (!path.isAbsolute(f)) return f;
+              const rel = path.relative(wt.directory, f);
+              return rel && !rel.startsWith("..") ? rel : null;
+            })
+            .filter(Boolean);
+          await L.gitCommit(wt.directory, `auto(${ctxState.taskID}): ${unit.id} ${unit.type || "impl"}`, true, declared);
+          const wtHead = await L.gitHead(wt.directory);
+          if (ctxState.abort.reason) {
+            st.status = "failed";
+            st.error = `skipped merge: ${ctxState.abort.reason}`;
+            await report(`${unit.id} 已通过验收，但因其他单元冲突停止，未合并（worktree: ${wt.directory}）`);
+            return;
+          }
+          if (!(await L.gitIsClean(rootDir))) {
+            st.status = "failed";
+            st.error = `repo not clean before merge; refusing to merge`;
+            ctxState.abort.reason = `dirty root before merging ${unit.id}`;
+            await report(`${unit.id} 验收通过但主仓库不干净，已停止并保留 worktree: ${wt.directory}`);
+            return;
+          }
+          const merged = await L.gitMergeSquash(rootDir, wtHead);
+          if (!merged.ok) {
+            st.status = "failed";
+            st.error = `merge conflict: ${merged.conflicts.join(", ") || merged.output}`;
+            ctxState.abort.reason = `merge conflict on ${unit.id}`;
+            await L.gitResetHard(rootDir);
+            await report(`${unit.id} 合并冲突，已停止并保留 worktree: ${wt.directory}\n冲突文件: ${st.error}`);
+            return;
+          }
+          if (opts.integrationCommand) {
+            try {
+              await L.shell(opts.integrationCommand, rootDir);
+            } catch (e) {
+              await L.gitResetHard(rootDir);
+              st.status = "failed";
+              st.error = `integration check failed: ${e?.message || e}`;
+              await report(`${unit.id} 集成检查失败，已回滚该单元合并并保留 worktree: ${wt.directory}\n${st.error}`);
+              return;
+            }
+          }
+          await L.gitCommitStaged(rootDir, `auto(${ctxState.taskID}): merge ${unit.id}`);
+          st.status = "done";
+          st.commit = await L.gitHead(rootDir).catch(() => "");
+          try {
+            await ctx.worktree.remove({ projectID, directory: wt.directory, force: false });
+          } catch {}
+          await report(`${unit.id} 完成并合并 (第 ${round} 轮验收)`);
+          return;
+        } catch (e) {
+          st.status = "failed";
+          st.error = e?.message || String(e);
+          await report(`${unit.id} 合并/提交失败，已保留 worktree: ${wt.directory}\n${st.error}`);
+          return;
+        }
+      }
+
+      if (v.verdict !== "INCOMPLETE") {
+        st.status = "failed";
+        st.error = `verifier returned no verdict: ${v.raw.slice(0, 200)}`;
+        await report(`${unit.id} 验收结果无法解析，已保留 worktree: ${wt.directory}`);
+        return;
+      }
+
+      gapType = v.gapType || "IMPL_GAP";
+      gaps = v.raw;
+      await report(`${unit.id} 第 ${round} 轮未通过 (${gapType})，打回继续`);
+    }
+
+    st.status = "failed";
+    st.error = `not done after ${opts.maxVerifyRounds} rounds; last gaps:\n${gaps}`;
+    await report(`${unit.id} ${opts.maxVerifyRounds} 轮后仍未完成，已保留 worktree: ${wt.directory}\n${gaps}`);
+  }
+
+  return async function run(sessionID, taskText) {
+    rootSessionID = sessionID;
+    const id = L.taskID(taskText);
+    await report(`开始任务 ${id}`);
+
+    if (!(await L.gitIsRepo(rootDir))) {
+      throw new Error(`当前目录不是 git 仓库：${rootDir}\n请先 git init 后再运行 /auto（requireGit=true）。`);
+    }
+    if (!(await L.gitIsClean(rootDir))) {
+      throw new Error(`工作区不干净：${rootDir}\n请先提交或暂存现有改动，避免合并时误伤。`);
+    }
+
+    const plannerWt = await ctx.worktree.create({
+      projectID,
+      name: `auto-${id}-plan`,
+    });
+    const planDir = path.join(plannerWt.directory, ".agents", ".plans");
+    await fs.mkdir(planDir, { recursive: true });
+    const planner = await spawn("planner", opts.models?.planner, `plan:${id}`, plannerWt.directory);
+    await ask(planner, await planPrompt(taskText, id, planDir));
+    await syncPlans(plannerWt.directory);
+    await report(`规划完成，写入 .agents/.plans/${id}.md 与 ${id}.json`);
+    try {
+      await L.gitCommitPaths(rootDir, `auto(${id}): plan`, [".agents/.plans"]);
+    } catch {}
+
+    let plan = await readPlan(id);
+    let missing = await missingUnitFiles(plan);
+    if (missing.length) {
+      await ask(planner, [
+        `计划缺少以下单元的规格文件：${missing.join(", ")}。`,
+        `请只为这些单元补写 \`${planDir}/${id}-<单元ID>.md\`（目标、范围、契约、验收标准、依赖），并保持 plan.json 一致；不要改动其他内容。`,
+        `任务ID：${id}。`,
+      ].join("\n"));
+      await syncPlans(plannerWt.directory);
+      plan = await readPlan(id);
+      missing = await missingUnitFiles(plan);
+      if (missing.length) {
+        throw new Error(`计划缺少单元规格文件：${missing.join(", ")}\n预期路径：${planDir}/${id}-<单元ID>.md`);
+      }
+    }
+    const st = new Map();
+    const ctxState = { taskID: id, taskText, abort: { reason: "" }, planDir, planWtDir: plannerWt.directory, get: (k) => st.get(k) };
+    for (const u of plan.units) st.set(u.id, { unit: u, status: "todo", rounds: 0 });
+
+    const done = () => [...st.values()].filter((s) => s.status === "done").length;
+    const failed = () => [...st.values()].filter((s) => s.status === "failed").length;
+
+    while (done() + failed() < plan.units.length) {
+      if (ctxState.abort.reason) break;
+      const ready = plan.units.filter(
+        (u) => st.get(u.id).status === "todo" && (u.deps || []).every((d) => st.get(d)?.status === "done"),
+      );
+      if (!ready.length) break;
+      const batch = ready.slice(0, opts.maxConcurrent);
+      await Promise.all(batch.map((u) => runUnit(u, ctxState, planner)));
+    }
+
+    const leftovers = [...st.entries()].filter(([, s]) => s.status === "todo");
+    for (const [uid, s] of leftovers) {
+      s.status = "failed";
+      s.error = ctxState.abort.reason ? `aborted: ${ctxState.abort.reason}` : "dependencies not satisfied";
+    }
+
+    const lines = [...st.entries()].map(([uid, s]) => `${uid}: ${s.status}${s.error ? ` (${s.error})` : ""}`);
+    // Session title is the only surface that is visible without waking an agent
+    // turn, so mirror the final result there too.
+    const mark = failed() || ctxState.abort.reason ? "❌" : "✅";
+    await ctx.session
+      .update({ sessionID, title: `auto ${mark} ${done()}/${plan.units.length}` })
+      .catch(() => {});
+    if (!failed() && !ctxState.abort.reason) {
+      try {
+        await ctx.worktree.remove({ projectID, directory: plannerWt.directory, force: false });
+      } catch {}
+    }
+    await report(`任务 ${id} 结束\n${lines.join("\n")}`);
+    return lines.join("\n");
+  };
+}

@@ -1,0 +1,260 @@
+import { execFile, exec } from "node:child_process";
+import { promisify } from "node:util";
+import fsSync from "node:fs";
+
+const execFileAsync = promisify(execFile);
+const execAsync = promisify(exec);
+
+export async function run(cmd, args = [], cwd) {
+  const { stdout } = await execFileAsync(cmd, args, { cwd, maxBuffer: 8 * 1024 * 1024 });
+  return stdout.trim();
+}
+
+export async function shell(command, cwd) {
+  const { stdout } = await execAsync(command, { cwd, maxBuffer: 8 * 1024 * 1024 });
+  return stdout.trim();
+}
+
+export function parseModel(ref) {
+  if (!ref || typeof ref !== "string") return undefined;
+  const i = ref.indexOf("/");
+  if (i <= 0) return undefined;
+  return { providerID: ref.slice(0, i), id: ref.slice(i + 1) };
+}
+
+export function slugify(text) {
+  return String(text)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32) || "task";
+}
+
+export function taskID(text) {
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}-${String(d.getHours()).padStart(2, "0")}${String(d.getMinutes()).padStart(2, "0")}${String(d.getSeconds()).padStart(2, "0")}`;
+  return `auto-${stamp}-${slugify(text)}`;
+}
+
+export async function withTimeout(promise, ms, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function lastAssistantText(messages, after) {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const raw = messages[i];
+    const m = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+    if (!m) continue;
+    const created = m?.time?.created;
+    if (typeof after === "number" && typeof created === "number" && created <= after) break;
+    if (m.type !== "assistant" || !Array.isArray(m.content)) continue;
+    const parts = m.content
+      .filter((p) => p?.type === "text" && typeof p.text === "string")
+      .map((p) => p.text);
+    if (parts.length && parts.join("\n").trim()) return parts.join("\n");
+  }
+  return "";
+}
+
+export function validatePlan(plan) {
+  if (!plan || typeof plan !== "object") throw new Error("plan.json is not an object");
+  if (!Array.isArray(plan.units) || plan.units.length === 0) throw new Error("plan.json has no units");
+  const ids = new Set();
+  for (const u of plan.units) {
+    if (!u.id || typeof u.id !== "string") throw new Error("unit missing id");
+    if (ids.has(u.id)) throw new Error(`duplicate unit id: ${u.id}`);
+    ids.add(u.id);
+  }
+  for (const u of plan.units) {
+    for (const d of u.deps || []) {
+      if (!ids.has(d)) throw new Error(`unit ${u.id} depends on unknown unit ${d}`);
+      if (d === u.id) throw new Error(`unit ${u.id} depends on itself`);
+    }
+  }
+  // cycle check
+  const state = new Map();
+  const visit = (id) => {
+    if (state.get(id) === 2) return;
+    if (state.get(id) === 1) throw new Error(`dependency cycle at ${id}`);
+    state.set(id, 1);
+    const u = plan.units.find((x) => x.id === id);
+    for (const d of u?.deps || []) visit(d);
+    state.set(id, 2);
+  };
+  for (const u of plan.units) visit(u.id);
+  return plan;
+}
+
+export function parseVerdict(text) {
+  const vm = String(text || "").match(/^\s*VERDICT:\s*(DONE|INCOMPLETE)\s*$/m);
+  const gm = String(text || "").match(/^\s*GAP_TYPE:\s*(PLAN_GAP|IMPL_GAP)\s*$/m);
+  if (!vm) return { verdict: "UNKNOWN", gapType: gm?.[1] || null, raw: String(text || "") };
+  return {
+    verdict: vm[1],
+    gapType: vm[1] === "INCOMPLETE" ? gm?.[1] || "IMPL_GAP" : null,
+    raw: String(text || ""),
+  };
+}
+
+export async function gitHead(dir) {
+  return run("git", ["rev-parse", "HEAD"], dir);
+}
+
+export async function gitIsRepo(dir) {
+  try {
+    return (await run("git", ["rev-parse", "--is-inside-work-tree"], dir)) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export async function gitIsClean(dir) {
+  try {
+    return (await run("git", ["status", "--porcelain"], dir)) === "";
+  } catch {
+    return false;
+  }
+}
+
+const IDENT = [
+  "-c", "user.name=OpenCode Auto",
+  "-c", "user.email=auto@opencode.local",
+];
+
+export async function gitCommit(dir, message, allowEmpty = true, paths = null) {
+  if (Array.isArray(paths) && paths.length) {
+    // Stage only the unit's declared files so stray artifacts (e.g. __pycache__)
+    // never reach the merge. Paths that do not exist are ignored.
+    for (const p of paths) {
+      try {
+        await run("git", ["add", "-A", "--", p], dir);
+      } catch {}
+    }
+  } else {
+    await run("git", ["add", "-A"], dir);
+  }
+  const args = [...IDENT, "commit", "-m", message];
+  if (allowEmpty) args.push("--allow-empty");
+  return run("git", args, dir);
+}
+
+export async function gitCommitStaged(dir, message) {
+  try {
+    return await run("git", [...IDENT, "commit", "-m", message], dir);
+  } catch (e) {
+    // The squash merge can be empty when the unit's result is already on the
+    // branch (e.g. a stub that already satisfies the impl). Not a failure.
+    // Use a locale-independent staged check.
+    try {
+      await run("git", ["diff", "--cached", "--quiet"], dir);
+      return "";
+    } catch {}
+    throw e;
+  }
+}
+
+export async function gitCommitPaths(dir, message, paths) {
+  await run("git", ["add", "--", ...paths], dir);
+  const args = [...IDENT, "commit", "-m", message];
+  try {
+    return await run("git", args, dir);
+  } catch (e) {
+    // Nothing staged (e.g. plans dir already committed): don't fail the run.
+    try {
+      await run("git", ["diff", "--cached", "--quiet"], dir);
+      return "";
+    } catch {}
+    throw e;
+  }
+}
+
+export async function gitMergeSquash(root, ref) {
+  try {
+    // A successful squash merge stages the branch diff (status is non-empty),
+    // so success is decided by the exit code, not by status.
+    const out = await run("git", [...IDENT, "merge", "--squash", ref], root);
+    return { ok: true, conflicts: [], output: out };
+  } catch (e) {
+    let conflicts = [];
+    try {
+      conflicts = (await run("git", ["diff", "--name-only", "--diff-filter=U"], root))
+        .split("\n").filter(Boolean);
+    } catch {}
+    return { ok: false, conflicts, output: String(e?.stdout || e?.message || e) };
+  }
+}
+
+export async function gitResetHard(dir) {
+  return run("git", ["reset", "--hard", "HEAD"], dir);
+}
+
+export function unwrap(result) {
+  if (result && typeof result === "object" && "data" in result) return result.data;
+  return result;
+}
+
+let debugEnabled = typeof process !== "undefined" && process.env?.OPENCODE_AUTO_DEBUG === "1";
+
+export function setDebug(enabled) {
+  if (typeof enabled === "boolean") debugEnabled = enabled;
+}
+
+export function trace(text) {
+  if (!debugEnabled) return;
+  try {
+    fsSync.appendFileSync("/tmp/auto-orch.log", `${new Date().toISOString()} ${text}\n`);
+  } catch {}
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function pendingForms(ctx, sessionID) {
+  const api = ctx.session?.form;
+  if (!api || typeof api.list !== "function") return [];
+  try {
+    return unwrap(await api.list({ sessionID })) || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function waitForIdle(ctx, sessionID, timeoutMs, after) {
+  const deadline = Date.now() + timeoutMs;
+  let last;
+  let n = 0;
+  while (Date.now() < deadline) {
+    const got = await ctx.session.get({ sessionID }).catch((e) => ({ __error: String(e) }));
+    const info = unwrap(got);
+    if (n++ === 0 || n % 10 === 0) trace(`wait ${sessionID} poll${n} ${JSON.stringify({outcome:info?.outcome,time:info?.time,after})}`);
+    last = info;
+    const t = info?.time;
+    // A freshly created session already has busy/idle markers. Only an idle
+    // newer than the prompt's user message means this turn actually finished.
+    if (
+      info?.outcome &&
+      typeof t?.idle === "number" &&
+      (typeof after !== "number" || t.idle > after)
+    ) break;
+    const forms = await pendingForms(ctx, sessionID);
+    if (forms.length) {
+      const q = forms.map((f) => `${f.id}: ${JSON.stringify(f.fields || f)}`).join("\n");
+      throw new Error(`NEEDS_USER_INPUT:\n${q}`);
+    }
+    await sleep(1500);
+  }
+  if (!last?.outcome || (typeof after === "number" && !(last?.time?.idle > after))) {
+    throw new Error(`session ${sessionID} did not finish in time`);
+  }
+  return last;
+}

@@ -1,0 +1,392 @@
+# auto-orchestrator 功能说明
+
+OpenCode V2 插件，把「规划 → 按依赖并行执行 → 独立验收 → 逐单元合并」做成**由代码持有计划**的确定性流水线。用一条 `/auto <任务>` 替代靠提示词临场编排的多 agent 流程。
+
+- 插件 ID：`auto-orchestrator`
+- 入口：`index.js`
+- 运行时目录：注册命令的会话所在项目目录（`ctx.location.directory`）
+- 版本：1.0.0
+
+---
+
+## 1. 它解决什么问题
+
+提示词编排的 `/auto` 有三个结构性问题：
+
+1. **计划在模型上下文里**：多轮之后会漂移、被压缩、无法复现。
+2. **并发不可控**：模型自己决定派几个、什么时候派，容易超并发或串行。
+3. **没有独立验收**：执行者自己说"完成"就算完成，越界改动和假完成无法拦截。
+
+本插件把计划落到 `.agents/.plans/` 文件，把调度放进 JS，把验收交给独立会话，把合并收口成每单元一次 squash。**模型只做单元内的判断，不做流程判断。**
+
+## 2. 设计原则
+
+| 原则 | 实现 |
+|---|---|
+| 计划由代码持有 | `plan.json` + 每单元规格文件；DAG 由插件拓扑排序 |
+| 写隔离 | planner 和每个执行单元各自一个 git worktree |
+| 验收独立 | verifier 会话只读核对，输出 `VERDICT` / `GAP_TYPE` |
+| 失败可路由 | `PLAN_GAP` 回 planner 重拆，`IMPL_GAP` 回原 executor 修 |
+| 合并可回滚 | 每单元一次 squash；冲突即停并保留现场 |
+| 不打扰主会话 | 进度用 `resume:false` 的 synthetic 写收件箱，不唤醒主 agent |
+
+## 3. 安装与启用
+
+插件目录：
+
+```text
+auto-orchestrator/
+├── package.json        # type=module, exports "." -> index.js
+├── index.js            # 读取 options、注册 /auto、错误上报
+├── orchestrator.js     # 规划 / 调度 / 执行 / 验收 / 合并
+├── lib.js              # git、解析、等待、调试工具
+├── README.md           # 快速上手
+└── FEATURES.md         # 本文档
+```
+
+在全局或项目 `opencode.json(c)` 中加载：
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./plugins/auto-orchestrator",
+      "options": {
+        "maxConcurrent": 6,
+        "maxVerifyRounds": 3,
+        "models": {
+          "planner": "provider/model",
+          "executor": "provider/model",
+          "verifier": "provider/model"
+        }
+      }
+    }
+  ]
+}
+```
+
+模型 ID 也可以放在插件目录下的 `models.local.json`（已加入 `.gitignore`，不会提交）：
+
+```json
+{
+  "planner": "provider/model",
+  "executor": "provider/model",
+  "verifier": "provider/model"
+}
+```
+
+优先级：`opencode.json` 的 `options.models` > `models.local.json` > agent 自身/父会话模型。三处都不配时，子会话不切换模型。
+
+前置要求：
+
+- 配置里必须存在 `planner`、`executor`、`verifier` 三个 agent（插件按名称创建子会话）。
+- `executor` 需要编辑和 shell 工具；`verifier` 建议只读（插件提示词已禁止其改文件）。
+- 目录必须是 **git 仓库**，且启动时工作区干净（含未跟踪文件）。
+- 修改插件源码后，触摸 `opencode.json` 触发插件重载；配置改动本身也会自动重载。
+
+## 4. 命令用法
+
+在任意会话中输入：
+
+```text
+/auto 创建 calc.py，包含 add(a,b) 和 mul(a,b) 两个独立函数
+```
+
+- 任务描述会被转成任务 ID：`auto-YYYYMMDD-HHMMSS-<slug>`。
+- 命令回调在服务端执行，不产生主会话的 agent 轮次。
+- 空参数只会在收件箱写一条用法提示。
+- 同一会话不要并发执行多个 `/auto`（收尾会改会话标题）；不同会话可并行，任务 ID 不同、worktree 不冲突。
+
+## 5. 端到端流程
+
+```mermaid
+flowchart TD
+  A["/auto 任务"] --> B{"git 仓库且干净?"}
+  B -- 否 --> X["报错，写入收件箱"]
+  B -- 是 --> C["planner worktree：只写计划"]
+  C --> D["回拷 .agents/.plans + 计划提交"]
+  D --> E{"单元规格齐全?"}
+  E -- 否 --> F["planner 补写一次"]
+  F --> E
+  E -- 是 --> G["就绪单元按 maxConcurrent 分批"]
+  G --> H["每单元 worktree：executor 实现"]
+  H --> I["verifier：VERDICT / GAP_TYPE"]
+  I -- "INCOMPLETE / PLAN_GAP" --> J["重规划或打回，≤ maxVerifyRounds"]
+  J --> H
+  I -- DONE --> K["scoped commit → squash 合并"]
+  K --> L{"冲突?"}
+  L -- 是 --> M["停止 + reset + 保留 worktree"]
+  L -- 否 --> N["集成检查 → 合并提交"]
+  N --> G
+  G --> O["收尾：标题 ✅/❌ + 收件箱报告"]
+```
+
+### 5.1 前置检查
+
+1. `git rev-parse --is-inside-work-tree` 必须为 true，否则直接报错，不降级。
+2. `git status --porcelain` 必须为空（忽略文件不算脏），否则拒绝启动，避免合并误伤。
+
+### 5.2 规划阶段
+
+- 建一个独立 worktree：`auto-<taskID>-plan`。
+- planner 会话移动到该 worktree，只允许写：
+
+```text
+.agents/.plans/
+├── .gitignore
+├── <taskID>.md          # 计划索引
+├── <taskID>.json        # 机器可读计划
+└── <taskID>-<unitID>.md # 每个单元的规格
+```
+
+- 提示词严禁 planner 写实现文件、改仓库已有文件。
+- planner 结束后，插件**只回拷** `.agents/.plans` 到主仓库，planner 在 worktree 里产生的其他文件会被丢弃。
+- `.agents/.plans/.gitignore` 由插件统一重写为：
+
+```gitignore
+# 本目录存放 OpenCode 工作流生成的任务计划，非源码
+*
+!.gitignore
+```
+
+- 只提交 `.agents/.plans` 路径（实际入 git 的只有 `.gitignore`），避免把 planner 的越界产物带进计划提交。
+- 若 `plan.json` 缺少某个单元的 `-U*.md`，自动让 planner 补写一轮；仍缺则任务失败并给出预期路径。
+
+### 5.3 DAG 调度与并发
+
+- 读取 `plan.json`，校验：单元非空、ID 唯一、依赖存在、无自依赖、无环。
+- 每轮筛选 `status=todo` 且所有依赖都已 `done` 的单元。
+- 每批最多取 `maxConcurrent` 个，`Promise.all` 并行执行。
+- 依赖未满足的剩余单元在结束时标记为 `failed: dependencies not satisfied`。
+- 任一单元触发合并冲突后置 abort 标志：不再启动新单元，已在飞单元通过验收也不再合并。
+
+### 5.4 单元执行
+
+每个普通单元（`type` 不是 `verify`）：
+
+1. 创建 worktree `auto-<taskID>-<unitID>`，从当前主分支状态检出。
+2. 分别创建 `exec:U*` 和 `verify:U*` 两个子会话，并 `move` 到该 worktree。
+3. 第 1 轮：executor 读取自己的单元规格文件，实现并自测。
+4. 每轮执行后：verifier 在**同一 worktree** 内独立读代码、`git diff`、跑测试证据，输出判定。
+5. 通过后：按单元声明文件提交 → squash 合并回主分支 →（可选）集成检查 → 删除 worktree。
+
+`type: "verify"` 的单元走轻量路径：不建 worktree、不派 executor，直接在主仓库用 verifier 按验收标准复核；通过即完成，失败则终止该单元。
+
+### 5.5 验收协议
+
+verifier 的最终回复必须包含独立行：
+
+```text
+VERDICT: DONE
+```
+
+或：
+
+```text
+VERDICT: INCOMPLETE
+GAP_TYPE: PLAN_GAP | IMPL_GAP
+<具体缺口列表>
+```
+
+路由规则：
+
+| 判定 | 动作 |
+|---|---|
+| `DONE` | 进入合并 |
+| `INCOMPLETE` + `IMPL_GAP` | 直接把缺口发回原 executor 继续修 |
+| `INCOMPLETE` + `PLAN_GAP` | 先让 planner 只重写该单元规格与 `plan.json` 条目，同步后再交 executor |
+| 无 `VERDICT` | 单元判失败，保留 worktree |
+| 超过 `maxVerifyRounds` | 单元判失败，保留 worktree 与最后缺口 |
+
+PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单元失败，不继续空转。
+
+### 5.6 合并语义
+
+1. **单元提交只包含该单元声明的文件**（`unit.files`）：
+   - 相对路径直接 stage；
+   - worktree 内的绝对路径转成相对路径；
+   - worktree 外的绝对路径丢弃；
+   - `files` 为空时回退为 `git add -A`。
+   这样可以避免 executor 产生的 `__pycache__`、临时脚本等进入合并。
+2. 取 worktree 的 HEAD commit，在主仓库执行 `git merge --squash <sha>`。
+   - 不使用 `auto/<task>/<unit>` 分支名：worktree 可能是 detached HEAD，分支名不一定存在。
+3. 合并成功后先跑 `integrationCommand`（若配置），**再**提交；集成检查失败会 `git reset --hard` 回滚该单元，保留 worktree。
+4. 提交使用 staged-only：若该单元结果已在主分支上（例如桩已满足实现），squash 没有差异，提交按 no-op 成功处理，不判失败。
+5. 合并前再次检查主仓库干净；不干净则停止并保留 worktree。
+6. 冲突：
+   - 记录冲突文件；
+   - `git reset --hard` 恢复主分支；
+   - 置 abort 标志，后续单元不再合并；
+   - 保留 worktree 现场，报告冲突文件。
+
+### 5.7 收尾
+
+- 成功（无 failed、无 abort）时删除 planner worktree；有失败时保留，便于排查。
+- 成功的单元 worktree 在合并后立即删除。
+- 会话标题改为 `auto ✅ n/m`（全部成功）或 `auto ❌ n/m`（有失败/中止）——这是不唤醒主会话也能立即看到的进度面。
+- 收件箱追加最终报告：`U1: done`、`U2: failed (原因)`。
+
+## 6. 计划文件格式
+
+`<taskID>.json`：
+
+```json
+{
+  "taskID": "auto-20261212-160957-...",
+  "goal": "一句话目标",
+  "units": [
+    {
+      "id": "U1",
+      "type": "stub",
+      "goal": "建立模块与函数落点",
+      "files": ["calc.py"],
+      "acceptance": ["import calc 成功", "add/mul 可无参调用"],
+      "deps": [],
+      "contract": "模块 calc；add 返回和，mul 返回积；先占位后实现"
+    },
+    {
+      "id": "U2",
+      "type": "impl",
+      "goal": "实现 add",
+      "files": ["calc.py"],
+      "acceptance": ["add(2,3) == 5"],
+      "deps": ["U1"],
+      "contract": "只改 add 函数体"
+    }
+  ]
+}
+```
+
+约束：
+
+- `id` 唯一；`deps` 必须指向存在的单元且不能成环。
+- `files` 是合并时唯一允许进入提交的路径清单，必须写全。
+- 同文件的不同函数应拆成不同单元，并显式声明依赖以保证合并顺序；跨文件单元可并行。
+- `type` 建议使用 `stub` / `impl` / `verify`；其他值按普通实现单元处理。
+
+每个单元必须有独立的 `<taskID>-<unitID>.md` 规格文件，内容包含目标、范围、契约、验收标准、依赖。
+
+## 7. 配置项
+
+| 选项 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `maxConcurrent` | number | `6` | 每批并行单元上限 |
+| `maxVerifyRounds` | number | `3` | 单单元最多执行/验收轮次 |
+| `requireGit` | boolean | `true` | 保留字段；当前始终要求 git 仓库 |
+| `merge` | string | `"squash"` | 保留字段；当前固定 squash |
+| `onConflict` | string | `"stop"` | 保留字段；当前固定停止并保留现场 |
+| `sessionTimeoutMs` | number | `900000` | 单次 `ask` 的等待上限（含规划） |
+| `integrationCommand` | string | `""` | 每单元合并后执行的检查命令；失败回滚该单元 |
+| `debug` | boolean | `false` | 写 `/tmp/auto-orch.log` 调试日志 |
+| `models.planner` | string | 未设置 | `provider/model`；未设置时用 agent/父会话模型 |
+| `models.executor` | string | 未设置 | 同上 |
+| `models.verifier` | string | 未设置 | 同上 |
+
+说明：
+
+- 仓库不内置任何模型 ID。模型属于本地配置：可写在 `opencode.json` 的 `options.models`，或插件目录的 `models.local.json`（已 gitignore）。
+- 优先级：`options.models` > `models.local.json` > 子会话继承。`models` 采用浅合并，只覆盖传入的键。
+- `requireGit` / `merge` / `onConflict` 是早期设计保留字段，当前行为固定；为兼容旧配置而保留。
+- 调试也可通过服务进程环境变量 `OPENCODE_AUTO_DEBUG=1` 打开。
+
+## 8. 会话与模型
+
+```text
+主会话（发起 /auto）
+└── plan:<taskID>             planner，位于 planner worktree
+└── exec:U1 / verify:U1       U1 的 executor / verifier，位于 U1 worktree
+└── exec:U2 / verify:U2       U2 的 executor / verifier，位于 U2 worktree
+```
+
+- 子会话都通过 `parentID` 挂在主会话下。
+- 创建后先 `switchModel`，再 `move` 到目标目录。
+- 子会话继承主会话的权限与沙箱策略；插件不额外提权。
+- 单个 `ask` 的完成判定：`ctx.session.get` 返回 `outcome`，且 `time.idle` 晚于本轮用户消息的 `time.created`。新会话创建时已有旧的 idle 标记，不能用 `idle > busy` 判断。
+- 若子会话弹出 question/form，插件抛出 `NEEDS_USER_INPUT` 并终止任务；需要用户回答后重跑。
+
+## 9. 进度与结果可见性
+
+进度消息使用：
+
+```js
+ctx.session.synthetic({ sessionID, text: "[auto] ...", resume: false })
+```
+
+为什么不用 `resume: true`：
+
+- 它会启动主会话的一轮真实 agent 工作；
+- 实测中主 agent 会并行重做任务并修改文件（例如自行创建 `alpha.py`），破坏隔离；
+- 因此插件选择"只入收件箱、不唤醒"。
+
+可见性：
+
+- 详细进度与最终报告保存在会话收件箱，用户下一次与该会话交互时按序出现；
+- 会话标题立即显示 `auto ✅ n/m` / `auto ❌ n/m`；
+- 调试时可用 `GET /api/session/{sessionID}/inbox` 查看队列。
+
+## 10. 失败与边界处理
+
+| 场景 | 行为 |
+|---|---|
+| 非 git 仓库 | 直接报错，不创建任何 worktree |
+| 工作区脏（含未跟踪） | 直接报错，不启动 |
+| `plan.json` 缺失/非法 | 任务失败并报错 |
+| 计划缺少单元规格 | 自动补写一次；仍缺则失败 |
+| planner 提问 | 终止任务，抛出 `NEEDS_USER_INPUT` |
+| 子会话超时 | 抛出超时错误，保留现场 |
+| worktree 创建失败 | 该单元失败，其他单元继续 |
+| verifier 无 VERDICT | 该单元失败，保留 worktree |
+| 验收不通过 | 打回，最多 `maxVerifyRounds` 轮 |
+| PLAN_GAP 重规划无效 | 该单元失败，不继续空转 |
+| 合并冲突 | 停止后续合并、恢复主分支、保留 worktree |
+| 合并前主仓库变脏 | 停止并保留 worktree（防误合并） |
+| 集成检查失败 | 回滚该单元合并、保留 worktree、其他单元继续 |
+| 单元 diff 为空 | 视为已完成（no-op 合并） |
+| 命令回调抛错 | 收件箱写入 `[auto] 失败：...` |
+
+## 11. 调试
+
+- 开启：`options.debug = true` 或服务进程 `OPENCODE_AUTO_DEBUG=1`。
+- 日志：`/tmp/auto-orch.log`，记录 `ask` 开始/提示时间戳/轮询/context 长度/文本长度。
+- 语法检查：`node --check index.js orchestrator.js lib.js`。
+- 查看会话树：`GET /api/session?parentID=<rootSessionID>`。
+- 查看收件箱：`GET /api/session/<rootSessionID>/inbox`。
+
+## 12. 已知限制
+
+- 端到端实测覆盖 2 个单元的并行；`maxConcurrent` 大于 2 的截断逻辑存在但未用 7+ 单元实测。
+- 合并成功/冲突检测、空 diff、白名单提交有单元级验证；真实的「冲突停止」和「集成检查回滚」未做完整端到端演练。
+- 进度消息在下一次用户交互前不可见；这是避免唤醒主会话的取舍。
+- 会话标题会被写入最终状态，不会恢复原标题。
+- 计划只做结构校验；单元拆分质量、验收标准是否合理仍取决于 planner/verifier。
+- 不提供每单元独立权限沙箱；子会话继承主会话权限。
+- `unit.files` 是合并白名单：planner 漏写文件会导致该文件不进入提交（验收阶段通常会暴露）。
+- 非 git 仓库不支持；需要先 `git init`。
+
+## 13. 验证方法（冒烟）
+
+在一个临时 git 仓库中：
+
+```bash
+mkdir /tmp/auto-smoke && cd /tmp/auto-smoke
+git init && git commit --allow-empty -m init
+# 在 OpenCode 里对该目录开会话，执行：
+/auto 创建 alpha.py（a1、a2 两个独立函数）和 beta.py（b1、b2 两个独立函数），互不依赖
+```
+
+检查点：
+
+1. `.agents/.plans/` 下有 `.md`、`.json`、`-U*.md` 和 `.gitignore`。
+2. 批处理内两个 executor 的 `busy` 时间区间重叠（真并行）。
+3. 每个单元一次 `merge U*` 提交，且只含该单元的文件。
+4. 计划提交只含 `.agents/.plans/.gitignore`。
+5. 主会话 `context` 为空（未被唤醒），标题为 `auto ✅ n/m`。
+6. 成功单元的 worktree 已删除；收件箱有完整进度与最终报告。
+
+## 14. 维护提示
+
+- 改验收协议：同时改 `verifierPrompt`、`parseVerdict`、`runUnit` 路由，否则判定会解析失败。
+- 改计划格式：同时改 `planPrompt`、`readPlan`（`_file` 命名）、`validatePlan`。
+- 改合并策略：改 `gitCommit`（白名单 stage）、`gitMergeSquash`、`gitCommitStaged` 三处，并补对应测试。
+- 改等待逻辑：保持"新 idle 必须晚于本轮用户消息"的不变量，否则会退化为读到上一轮结果。
+- 不要把进度消息改回 `resume: true`：会唤醒主 agent 并重复执行任务。
