@@ -9,7 +9,8 @@ OpenCode V2 插件：把「规划 → 并行执行 → 独立验收 → 合并�
 在**任意 git 仓库**的 OpenCode 会话里：
 
 ```text
-/auto <任务描述>
+/auto <任务描述>        # 跑完整流水线
+/auto-debug [on|off]   # 开关调试模式，无参数则切换；对后续 /auto 生效
 ```
 
 要求：
@@ -57,5 +58,5 @@ OpenCode V2 插件：把「规划 → 并行执行 → 独立验收 → 合并�
 ## 行为说明
 
 - 进度/结果用 `resume: false` 的 synthetic 消息写入会话收件箱，**不会唤醒用户会话**（唤醒会触发一轮真实 agent 工作，重复甚至改动文件）。这些消息在用户下一次交互时按序显示；会话标题提供即时的最终状态。
-- 调试日志：设置环境变量 `OPENCODE_AUTO_DEBUG=1` 后写入 `/tmp/auto-orch.log`（默认关闭）。
+- 调试：会话内 `/auto-debug [on|off]` 运行时开关，或配置 `options.debug: true`；开启后写结构化事件流并做子代理越界核查，详见 FEATURES §11。仅需文本日志时设置 `OPENCODE_AUTO_DEBUG=1`，写入 `/tmp/auto-orch.log`。
 - 计划文件不会自动删除；确认无用后可手动删除 `.agents/.plans/`。
