@@ -3,18 +3,32 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Plugin } from "@opencode/plugin";
 import { createOrchestrator } from "./orchestrator.js";
+import { AutoModels, MODEL_AGENTS } from "./rpc.js";
 
 // Model choices are local configuration and must not be committed.
-// Precedence: opencode.json plugin options > models.local.json > agent default.
+// Precedence: models.local.json > opencode.json options.models > agent default.
+// The local file is what the TUI picker (/auto-model) writes, so it must win.
 const LOCAL_MODELS_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "models.local.json");
 
-function loadLocalModels() {
+function readModelsFile() {
   try {
     const parsed = JSON.parse(fs.readFileSync(LOCAL_MODELS_FILE, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
   }
+}
+
+function writeModelsFile(models) {
+  const clean = {};
+  for (const agent of MODEL_AGENTS) {
+    const value = models[agent];
+    if (typeof value === "string" && value.trim()) clean[agent] = value.trim();
+  }
+  const tmp = `${LOCAL_MODELS_FILE}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(clean, null, 2)}\n`);
+  fs.renameSync(tmp, LOCAL_MODELS_FILE);
+  return clean;
 }
 
 const DEFAULTS = {
@@ -31,11 +45,72 @@ const DEFAULTS = {
 
 export default Plugin.define({
   id: "auto-orchestrator",
-  setup(ctx) {
+  async setup(ctx) {
     const user = ctx.options || {};
     const opts = { ...DEFAULTS, ...user };
-    opts.models = { ...loadLocalModels(), ...(user.models || {}) };
+    const optionsModels = user.models && typeof user.models === "object" ? user.models : {};
+
+    const currentModels = () => {
+      const local = readModelsFile();
+      const refs = {};
+      for (const agent of MODEL_AGENTS) {
+        const value = local[agent] || optionsModels[agent];
+        if (typeof value === "string" && value.trim()) refs[agent] = value.trim();
+      }
+      return refs;
+    };
+    const snapshot = () => {
+      const models = {};
+      for (const agent of MODEL_AGENTS) models[agent] = opts.models?.[agent] || "";
+      return models;
+    };
+
+    opts.models = currentModels();
+    // Re-read before every run so a picker change applies without a reload.
+    opts.resolveModels = async () => {
+      opts.models = currentModels();
+      return opts.models;
+    };
+
     const orchestrate = createOrchestrator(ctx, opts);
+
+    if (typeof ctx.rpc?.register === "function") {
+      await ctx.rpc.register(AutoModels, {
+        get: async () => ({ models: snapshot() }),
+        set: async (input, context) => {
+          const agent = String(input?.agent || "");
+          if (!MODEL_AGENTS.includes(agent)) {
+            return context.error("invalid", "unknown agent", {
+              message: `agent must be one of: ${MODEL_AGENTS.join(", ")}`,
+            });
+          }
+          const model = String(input?.model || "").trim();
+          if (model) {
+            if (!/^[^\s/]+\/[^\s]+$/.test(model)) {
+              return context.error("invalid", "bad model ref", {
+                message: `model must be "provider/model", got: ${model}`,
+              });
+            }
+            const listed = await ctx.model.list().catch(() => []);
+            const available = Array.isArray(listed) ? listed : listed?.data || [];
+            const known = new Set(
+              available.map((m) => `${m.providerID}/${m.modelID ?? m.id}`),
+            );
+            if (known.size && !known.has(model)) {
+              return context.error("invalid", "unknown model", {
+                message: `model is not available at this location: ${model}`,
+              });
+            }
+          }
+          const next = { ...readModelsFile() };
+          if (model) next[agent] = model;
+          else delete next[agent];
+          writeModelsFile(next);
+          opts.models = currentModels();
+          return { models: snapshot() };
+        },
+      });
+    }
 
     ctx.command.transform((editor) => {
       // /auto runs in normal mode; /auto-debug runs the same pipeline with the

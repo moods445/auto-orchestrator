@@ -11,7 +11,10 @@ OpenCode V2 插件：把「规划 → 并行执行 → 独立验收 → 合并�
 ```text
 /auto <任务描述>        # 正常模式：跑完整流水线
 /auto-debug <任务描述>  # 调试模式：同 /auto，额外记录流程事件、行级溯源与子代理越界核查
+/auto-model            # 在 TUI 弹窗中设置 planner / executor / verifier 使用的模型
 ```
+
+`/auto-model` 是 TUI 插件提供的选择器（两级弹窗，可按名称搜索模型）。选择保存到插件目录的 `models.local.json`，**下次 `/auto` 生效**，无需重载插件。首次新增 TUI 部分后需要重开一次 TUI 才会出现该命令。
 
 要求：
 
@@ -51,7 +54,7 @@ OpenCode V2 插件：把「规划 → 并行执行 → 独立验收 → 合并�
 | `sessionTimeoutMs` | `900000` | 子会话单轮超时 |
 | `askTimeoutMs` | `300000` | 等待用户确认创建空 commit 的上限 |
 | `integrationCommand` | `""` | 每单元合并后执行的集成检查命令；失败则该单元判失败并保留 worktree |
-| `models.planner` / `.executor` / `.verifier` | 未设置 | `provider/model`；可写在 `opencode.json` 或本地 `models.local.json`（已 gitignore） |
+| `models.planner` / `.executor` / `.verifier` | 未设置 | `provider/model`；`models.local.json`（被 `/auto-model` 写入，已 gitignore）优先，其次 `opencode.json` 的 `options.models` |
 | `requireGit` / `merge` / `onConflict` | `true` / `squash` / `stop` | `requireGit` 控制非仓库时自动 init 还是报错；其余为保留字段 |
 
 ## 行为说明

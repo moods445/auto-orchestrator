@@ -94,6 +94,8 @@ auto-orchestrator/
 ```
 
 - `/auto` 为正常模式；`/auto-debug` 为调试模式：跑同一条流水线，额外记录流程事件、行级溯源，并核查子代理越界。两者都没有模式参数。
+- `/auto-model` 打开 TUI 选择器：先选代理（planner / executor / verifier），再从当前 location 可用、支持工具的 chat 模型中选模型（可搜索）。选「默认」清除该代理的覆盖。
+- 选择保存到 `models.local.json`，每次 `/auto` 启动时重新读取，因此改完下一次运行即生效，不需要重载插件；只影响之后的运行。
 - 任务描述会被转成任务 ID：`auto-YYYYMMDD-HHMMSS-<slug>`。
 - 命令回调在服务端执行，不产生主会话的 agent 轮次。
 - 空参数只会在收件箱写一条用法提示。
@@ -290,8 +292,10 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 
 说明：
 
-- 仓库不内置任何模型 ID。模型属于本地配置：可写在 `opencode.json` 的 `options.models`，或插件目录的 `models.local.json`（已 gitignore）。
-- 优先级：`options.models` > `models.local.json` > 子会话继承。`models` 采用浅合并，只覆盖传入的键。
+- 仓库不内置任何模型 ID。模型属于本地配置：优先读插件目录的 `models.local.json`（`/auto-model` 写入，已 gitignore），没有再回落到 `opencode.json` 的 `options.models`。
+- 优先级：`models.local.json` > `options.models` > 子会话继承。三项都缺省时子会话不切换模型。
+- 每次 `/auto` 开始会重新解析上述配置，因此选择器改动无需重启或重载插件。
+- `/auto-model` 由插件的 TUI 部分提供，经 RPC 写入服务端；TUI 与服务端分离时同样有效。首次加载 TUI 部分后需重开一次 TUI。
 - `merge` / `onConflict` 是保留字段，当前行为固定；为兼容旧配置而保留。
 - 文本日志（`OPENCODE_AUTO_DEBUG=1` 时写入 `/tmp/auto-orch.log`）对所有运行生效；结构化调试事件只由 `/auto-debug` 产生。
 
@@ -304,6 +308,7 @@ PLAN_GAP 重规划后会检查规格文件确实存在；重规划失败则单�
 ```
 
 - 子会话都通过 `parentID` 挂在主会话下。
+- 每次 `/auto` 开始时重新解析 `models.local.json` / `options.models`，再给子会话 `switchModel`；因此 `/auto-model` 的修改对下一次运行立即生效。
 - 创建后先 `switchModel`，再 `move` 到目标目录。
 - 子会话继承主会话的权限与沙箱策略；插件不额外提权。
 - 单个 `ask` 的完成判定：`ctx.session.get` 返回 `outcome`，且 `time.idle` 晚于本轮用户消息的 `time.created`。新会话创建时已有旧的 idle 标记，不能用 `idle > busy` 判断。

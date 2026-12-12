@@ -540,6 +540,12 @@ export function createOrchestrator(ctx, opts) {
       const info = L.unwrap(await ctx.session.get({ sessionID }));
       if (typeof info?.title === "string") rootBaseTitle = info.title;
     } catch {}
+    // Pick up picker changes made since the plugin loaded.
+    if (typeof opts.resolveModels === "function") {
+      try {
+        opts.models = await opts.resolveModels();
+      } catch {}
+    }
     const id = L.taskID(taskText);
     const dbg = { enabled: debug === true, path: null };
     // Only ever turn the text trace on; OPENCODE_AUTO_DEBUG=1 stays effective
