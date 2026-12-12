@@ -359,7 +359,7 @@ ctx.session.synthetic({ sessionID, text: "[auto] ...", resume: false })
 开启：用 `/auto-debug <任务描述>` 执行（与 `/auto` 同一条流水线，仅本次运行启用调试）；服务进程设置 `OPENCODE_AUTO_DEBUG=1` 可只开文本日志。调试模式记录结构化事件流 + 边界核查：
 
 - **事件流文件**：运行期间写在系统临时目录 `opencode-auto-debug/<repo目录名>/<taskID>.debug.jsonl`（避免弄脏工作区触发干净检查）；run 走到收尾时拷回 `.agents/.plans/<taskID>.debug.jsonl` 并 force-add 提交入 git（`auto(<id>): debug log`），提前抛错终止的运行只保留临时目录里的日志。每行一个 JSON 事件，含 `ts`。覆盖 `task.start/end`、`repo.gitInit`、`emptyCommit.ask/answered/timeout`、`plan.start/boundary/done/committed`、`unit.start`、`unit.boundary`（executor 改动 vs 声明清单）、`verifier.boundary`（验收期间工作区快照对比）、`unit.verdict`（含 override 标记）、`unit.lines`（每文件新增行范围 + 单元提交 SHA）、`unit.merged`、`unit.done/failed/mergeConflict`。
-- **子代理越界判定**（仅 debug 模式）：executor 改动超出单元 `files` 声明（构建产物 `__pycache__/`、`target/`、`node_modules/`、`.pyc` 除外），或 verifier 在验收期间改动了工作区文件，则该轮判定被覆盖为 `INCOMPLETE + IMPL_GAP` 并打回 executor；规划阶段同样记录越界文件（仅记录）。
+- **子代理越界判定**（仅 debug 模式）：executor 改动超出单元 `files` 声明，或 verifier 在验收期间改动源码文件，则该轮判定被覆盖为 `INCOMPLETE + IMPL_GAP` 并打回 executor。构建/测试产物不算改动：`__pycache__/`、`target/`、`node_modules/`、`dist/`、`build/`、`coverage/`、`.pytest_cache/`、`.mypy_cache/`、`.ruff_cache/`、`.next/`、`Cargo.lock`、`package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`poetry.lock`、`uv.lock`、`.pyc`、`.DS_Store`；规划阶段同样记录越界文件（仅记录）。
 - **行级溯源**：`unit.lines` 给出单元提交中每文件的新增行范围；合并后主仓库对应行由 squash 提交承载，可用 `git blame <merge提交>` 精确定位到单元。
 - **入 git**：run 正常走到收尾时，debug 日志会被 force-add 提交（`auto(<id>): debug log`），因为计划目录默认被忽略；提前抛错终止的运行只保留本地日志文件。
 - 文本日志：`/tmp/auto-orch.log`（`ask` 开始/提示时间戳/轮询/context 长度/文本长度，以及每条结构化事件）。

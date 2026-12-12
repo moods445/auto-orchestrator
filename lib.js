@@ -11,6 +11,14 @@ export async function run(cmd, args = [], cwd) {
   return stdout.trim();
 }
 
+// Same as run() but keeps stdout verbatim. Git porcelain output encodes the
+// index/worktree status in the first two columns, and trimming drops the
+// leading space of an unstaged change (" M path").
+export async function runRaw(cmd, args = [], cwd) {
+  const { stdout } = await execFileAsync(cmd, args, { cwd, maxBuffer: 8 * 1024 * 1024 });
+  return stdout;
+}
+
 export async function shell(command, cwd) {
   const { stdout } = await execAsync(command, { cwd, maxBuffer: 8 * 1024 * 1024 });
   return stdout.trim();
@@ -258,7 +266,7 @@ export async function gitWorktreeRemove(repoDir, wtDir) {
 
 export async function gitStatusPorcelain(dir) {
   try {
-    return await run("git", ["status", "--porcelain", "--untracked-files=all"], dir);
+    return await runRaw("git", ["status", "--porcelain", "--untracked-files=all"], dir);
   } catch {
     return "";
   }
@@ -266,8 +274,11 @@ export async function gitStatusPorcelain(dir) {
 
 export function parseChangedFiles(porcelain) {
   const files = new Set();
-  for (const line of String(porcelain || "").split("\n")) {
+  for (let line of String(porcelain || "").split("\n")) {
     if (!line.trim()) continue;
+    // Defensive: if a caller trimmed the first line, git's unstaged marker
+    // (" M path") lost its leading space; restore the two-column status.
+    if (/^[MADRCU?!] /.test(line) && !/^[ MADRCU?!][MADRCU?!] /.test(line)) line = ` ${line}`;
     let p = line.slice(3).trim();
     if (p.includes(" -> ")) p = p.split(" -> ").pop().trim();
     p = p.replace(/^"|"$/g, "");

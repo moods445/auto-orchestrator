@@ -68,9 +68,20 @@ export function createOrchestrator(ctx, opts) {
       .filter(Boolean);
   }
 
-  const ARTIFACT_PREFIXES = ["__pycache__/", "target/", "node_modules/"];
+  const ARTIFACT_PREFIXES = [
+    "__pycache__/", "target/", "node_modules/", ".pytest_cache/", ".mypy_cache/",
+    ".ruff_cache/", "dist/", "build/", "coverage/", ".next/",
+  ];
+  const ARTIFACT_NAMES = [
+    "Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "poetry.lock", "uv.lock", ".DS_Store",
+  ];
   function isArtifactPath(p) {
-    return ARTIFACT_PREFIXES.some((x) => p.startsWith(x)) || p.endsWith(".pyc");
+    return (
+      ARTIFACT_PREFIXES.some((x) => p.startsWith(x)) ||
+      ARTIFACT_NAMES.includes(path.basename(p)) ||
+      p.endsWith(".pyc")
+    );
   }
 
   // Planning is done by the interactive (root) session itself, switched to
@@ -386,10 +397,15 @@ export function createOrchestrator(ctx, opts) {
       const verdictText = await ask(verifier, await verifierPrompt(current, summary, round));
       if (ctxState.dbg.enabled) {
         const afterV = await L.gitStatusPorcelain(wt.directory);
-        verifierModified = afterV !== verifierBefore;
+        // Compare source files only: running tests may create lockfiles or
+        // build output, which are not verifier edits to the unit.
+        const beforeFiles = L.parseChangedFiles(verifierBefore).filter((f) => !isArtifactPath(f));
+        const afterFiles = L.parseChangedFiles(afterV).filter((f) => !isArtifactPath(f));
+        verifierModified = JSON.stringify(beforeFiles) !== JSON.stringify(afterFiles);
         await dlog(ctxState.dbg, "verifier.boundary", {
           unit: unit.id, round, ok: !verifierModified,
-          ...(verifierModified ? { before: verifierBefore, after: afterV } : {}),
+          before: beforeFiles, after: afterFiles,
+          ...(verifierModified ? { beforeRaw: verifierBefore, afterRaw: afterV } : {}),
         });
       }
       let v = L.parseVerdict(verdictText);
